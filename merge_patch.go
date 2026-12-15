@@ -73,20 +73,18 @@ func applyMergePatchInPlace(original, patch any, b *budget, depth int) (any, err
 		return cloneValue(patch, b, depth)
 	}
 
+	origObj, isObj := original.(*Object)
+	if !isObj || origObj == nil {
+		if err := b.chargeNode(16); err != nil {
+			return nil, err
+		}
+		origObj = NewObject()
+	}
+
 	for _, e := range patchObj.entries {
 		if e.Value == nil {
-			if origObj, isObj := original.(*Object); isObj && origObj != nil {
-				origObj.Delete(e.Key)
-			}
+			origObj.Delete(e.Key)
 			continue
-		}
-		origObj, isObj := original.(*Object)
-		if !isObj || origObj == nil {
-			if err := b.chargeNode(16); err != nil {
-				return nil, err
-			}
-			origObj = NewObject()
-			original = origObj
 		}
 		branch, exists := origObj.Get(e.Key)
 		if !exists || branch == nil {
@@ -104,5 +102,5 @@ func applyMergePatchInPlace(original, patch any, b *budget, depth int) (any, err
 		}
 		origObj.Set(e.Key, updatedBranch)
 	}
-	return original, nil
+	return origObj, nil
 }

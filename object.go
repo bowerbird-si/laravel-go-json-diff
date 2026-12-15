@@ -255,6 +255,9 @@ func writeJSONValue(buf *bytes.Buffer, v any, depth, maxDepth int) error {
 			return err
 		}
 		buf.Write(b)
+		if !bytes.ContainsAny(b, ".eE") {
+			buf.WriteString(".0")
+		}
 		return nil
 	case json.Number:
 		parsed, err := parseJSONNumber(x.String())
