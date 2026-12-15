@@ -1,0 +1,78 @@
+tagline = "Go port of swaggest/json-diff: unordered JSON diff, RFC 6902 patch, RFC 7396 merge patch, and RFC 6901 pointer."
+lead = "Computes unordered JSON diffs with key-order and array rearrangement, generates and applies RFC 6902 JSON Patches and RFC 7396 JSON Merge Patches, resolves RFC 6901 JSON Pointers, and enforces bounded depth, document size, node count, and patch operation limits on untrusted inputs. Ships a stdlib-only core package and a Laravel for Go adapter, verified against 133 PHP-generated fixtures."
+install = "go get github.com/bowerbird-si/laravel-go-json-diff"
+
+[[feature]]
+title = "Key-order and array rearrangement"
+text = "Preserves exact JSON object key order in *Object, rearranges updated documents to match original keys, and matches reordered arrays by unique key or structural hash."
+
+[[feature]]
+title = "RFC 6902 JSON Patch"
+text = "Imports, exports, validates, and atomically applies add, remove, replace, move, copy, and test operations with typed error structs and continue-on-error support."
+
+[[feature]]
+title = "RFC 7396 JSON Merge Patch"
+text = "Applies merge patches without mutating caller inputs and generates minimal round-trip merge patches from Diff.MergePatch()."
+
+[[feature]]
+title = "RFC 6901 JSON Pointer"
+text = "Escapes, builds, splits, reads, adds, and removes values in both JSON String (/a~1b) and URI Fragment (#/a%20b) formats with strict array index validation."
+
+[[feature]]
+title = "Bounded untrusted input handling"
+text = "Enforces MaxDocumentBytes, MaxDepth, MaxPatchOps, MaxNodes, MaxPathLength, and MaxPatternLength to stop deep nesting, sparse index OOMs, and copy-bomb amplification."
+
+[[feature]]
+title = "Stdlib-only core and Laravel adapter"
+text = "Use the zero-dependency root jsondiff package anywhere, or register laraveljsondiff.New() for JSON_DIFF_* env config, context helpers, and PatchRule/PointerRule validation."
+
+[[example]]
+title = "Diff and rearrange arrays"
+text = "Compare two JSON documents regardless of key order or array item order and emit an RFC 6902 patch."
+lang = "go"
+code = '''
+original := []byte(`{"name":"Alex","roles":["viewer","editor"],"active":true}`)
+updated := []byte(`{"active":true,"roles":["editor","viewer"],"name":"Alex","team":"core"}`)
+
+diff, err := jsondiff.DiffJSON(original, updated, jsondiff.WithOptions(jsondiff.RearrangeArrays))
+if err != nil {
+	return err
+}
+patchJSON, err := diff.Patch().MarshalJSON()
+// diff.DiffCnt() == 1
+// patchJSON: [{"op":"add","path":"/team","value":"core"}]
+'''
+
+[[example]]
+title = "Validate and apply an RFC 6902 patch in Laravel"
+text = "Register laraveljsondiff.New() and validate incoming JSON Patch payloads with PatchRule()."
+lang = "go"
+code = '''
+router.Post("/documents/patch", func(r *web.Request) *web.Response {
+	var form struct {
+		Patch string `json:"patch"`
+	}
+	if err := r.ValidateInto(&form,
+		rule.Field(&form.Patch, rule.Required, laraveljsondiff.PatchRule().MaxOps(50)),
+	); err != nil {
+		return web.Fail(err)
+	}
+	updated, err := laraveljsondiff.ApplyPatchJSON(r, currentDoc, []byte(form.Patch))
+	if err != nil {
+		return web.JSON(map[string]string{"error": "patch failed"}).WithStatus(http.StatusUnprocessableEntity)
+	}
+	return web.JSON(json.RawMessage(updated))
+})
+'''
+
+[[example]]
+title = "Apply an RFC 7396 JSON Merge Patch"
+text = "Delete null keys and replace nested values without mutating the original document."
+lang = "go"
+code = '''
+updated, err := jsondiff.ApplyMergePatchJSON(
+	[]byte(`{"title":"Draft","author":{"given":"Alex","family":"Example"}}`),
+	[]byte(`{"title":"Published","author":{"family":null}}`),
+)
+// updated: {"title":"Published","author":{"given":"Alex"}}
+'''
