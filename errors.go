@@ -78,6 +78,10 @@ var (
 	// [Limits.MaxNodes].
 	ErrMaxNodesExceeded = errors.New("jsondiff: node count exceeds limit")
 
+	// ErrWorkLimitExceeded reports cumulative comparison, rearrangement, or
+	// array-shift work exceeding the derived work budget for [Limits.MaxNodes].
+	ErrWorkLimitExceeded = errors.New("jsondiff: work step limit exceeded")
+
 	// ErrPathTooLong reports a JSON Pointer or skip-path exceeding
 	// [Limits.MaxPathLength].
 	ErrPathTooLong = errors.New("jsondiff: JSON pointer exceeds maximum length")

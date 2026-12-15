@@ -67,10 +67,12 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 ## Differences from PHP
 
 - **Arbitrary PHP class property access (`pointer.php_objects`):** PHP's `JsonPointer` reads and writes dynamic properties on arbitrary PHP class instances via `__get`/`__set`/`__isset`/`__unset`. Go operates on JSON values (`*Object`, `map[string]any`, `[]any`, and JSON scalars); marshal structs to JSON and decode with `ParseJSON` before using pointer or patch APIs.
-- **Associative arrays (`diff.option.tolerate_associative_arrays`, `patch.flags.tolerate_associative_arrays`):** Go separates maps and `*Object` from slices (`[]any`) at the type level, so PHP associative-array coercion does not apply. Both option flags are accepted as no-ops for compatibility.
-- **Immutable inputs:** `Patch.Apply`, `ApplyMergePatch`, `PointerAdd`, `PointerRemove`, and `ValueReplacer.Process` return new values and leave caller inputs untouched, preserving RFC 6902 atomicity on failure.
-- **RE2 path filters:** `ValueReplacer` uses Go's linear-time RE2 `regexp` engine (`WithPathFilter` / `WithPathFilterPattern`) without PHP PCRE delimiters (pass `".*/data/.*"`, not `"~.*/data/.*~"`).
-- **Resource limits:** All entry points enforce configurable `Limits` (`MaxDocumentBytes`, `MaxDepth`, `MaxPatchOps`, `MaxNodes`, `MaxPathLength`, `MaxPatternLength`) on untrusted input.
+- **Associative arrays (`diff.option.tolerate_associative_arrays`, `patch.flags.tolerate_associative_arrays`):** Go separates maps and `*Object` from slices (`[]any`) at the type level, so `TolerateAssociativeArrays` is a no-op during diffing, while `PatchTolerateAssociativeArrays` (and `PointerTolerateAssociativeArrays`) allows adding non-numeric keys to a non-empty array by converting it into an ordered `*Object`.
+- **Immutable inputs and transactional continue-on-error:** `Patch.Apply`, `ApplyMergePatch`, `PointerAdd`, `PointerRemove`, and `ValueReplacer.Process` return new values without mutating caller inputs, and `ApplyContinueOnError` rolls back failed `move` source removals per operation.
+- **Strict RFC 6901 / RFC 6902 validation:** RFC 6902 `test` enforces type-aware equality (`{}` != `[]`) with mathematical numeric comparison (`1` == `1.0`). `ImportPatchJSON` rejects duplicate keys on operation objects, and `SplitPath` rejects invalid UTF-8, invalid tilde escapes, and malformed `%XX` escapes in URI fragments.
+- **RFC 7396 merge patch:** `ApplyMergePatch` converts non-object targets to `{}` on empty or null-only object patches per RFC 7396 Section 2, and standalone `MergePatch` generates whole-array replacements and preserves unchanged non-objects.
+- **RE2 path filters and per-call `AffectedPaths`:** `ValueReplacer` uses Go's linear-time RE2 `regexp` engine (`WithPathFilter` / `WithPathFilterPattern`) without PHP PCRE delimiters (pass `".*/data/.*"`, not `"~.*/data/.*~"`), and resets `AffectedPaths()` on each `Process` call.
+- **Resource limits:** All entry points enforce configurable `Limits` (`MaxDocumentBytes`, `MaxDepth`, `MaxPatchOps`, `MaxNodes`, `MaxPathLength`, `MaxPatternLength`, plus derived work-step limits) on untrusted input.
 
 ## Installation and configuration
 
@@ -85,7 +87,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-json-diff/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-28 tests · 133 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+39 tests · 133 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

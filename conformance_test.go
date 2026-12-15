@@ -146,14 +146,65 @@ func parsePointerFlags(t *testing.T, names []string) jsondiff.PointerFlag {
 	return mask
 }
 
+// assertJSONEqualUnordered compares two decoded JSON values independently of
+// jsondiff.New using strict container-type and scalar-type equality (objects
+// compared ignoring key order, arrays compared in exact order, int64 and
+// float64 distinguished to match PHP json_decode fixtures).
 func assertJSONEqualUnordered(t *testing.T, label string, got, want any) {
 	t.Helper()
-	d, err := jsondiff.New(want, got, jsondiff.WithOptions(jsondiff.StopOnDiff|jsondiff.SkipJSONPatch|jsondiff.SkipJSONMergePatch))
-	if err != nil {
-		t.Fatalf("%s: compare error: %v", label, err)
-	}
-	if d.DiffCnt() != 0 {
+	if !independentJSONEqual(got, want) {
 		t.Errorf("%s mismatch:\ngot:  %s\nwant: %s", label, mustJSON(t, got), mustJSON(t, want))
+	}
+}
+
+func independentJSONEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	switch x := a.(type) {
+	case bool:
+		y, ok := b.(bool)
+		return ok && x == y
+	case string:
+		y, ok := b.(string)
+		return ok && x == y
+	case int64:
+		y, ok := b.(int64)
+		return ok && x == y
+	case float64:
+		y, ok := b.(float64)
+		return ok && x == y
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !independentJSONEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case *jsondiff.Object:
+		y, ok := b.(*jsondiff.Object)
+		if !ok || (x == nil) != (y == nil) {
+			return false
+		}
+		if x == nil {
+			return true
+		}
+		if x.Len() != y.Len() {
+			return false
+		}
+		for _, e := range x.Entries() {
+			yv, exists := y.Get(e.Key)
+			if !exists || !independentJSONEqual(e.Value, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
 	}
 }
 
@@ -709,5 +760,61 @@ func TestRFC7396NonObjectWithEmptyOrNullOnlyPatch(t *testing.T) {
 	got2, err := jsondiff.ApplyMergePatchJSON([]byte(`[1,2]`), []byte(`{"a":null}`))
 	if err != nil || string(got2) != `{}` {
 		t.Errorf("ApplyMergePatchJSON([1,2], {\"a\":null}) = (%s, %v), want {}", got2, err)
+	}
+}
+
+func TestPatchOpBuilderAllSixOps(t *testing.T) {
+	t.Parallel()
+
+	p, err := jsondiff.NewPatch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Op(jsondiff.AddOp("/added", "v1")).
+		Op(jsondiff.TestOp("/added", "v1")).
+		Op(jsondiff.ReplaceOp("/added", "v2")).
+		Op(jsondiff.CopyOp("/copied", "/added")).
+		Op(jsondiff.MoveOp("/moved", "/copied")).
+		Op(jsondiff.RemoveOp("/added"))
+
+	if p.Len() != 6 {
+		t.Fatalf("Len() = %d, want 6", p.Len())
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("Validate(): %v", err)
+	}
+	out, err := p.ApplyJSON([]byte(`{}`))
+	if err != nil {
+		t.Fatalf("ApplyJSON: %v", err)
+	}
+	if string(out) != `{"moved":"v2"}` {
+		t.Errorf("ApplyJSON = %s, want {\"moved\":\"v2\"}", out)
+	}
+}
+
+func TestPatchTolerateAssociativeArraysEnabledVsDisabled(t *testing.T) {
+	t.Parallel()
+
+	patchRaw := []byte(`[{"op":"add","path":"/extra","value":99}]`)
+	doc := []byte(`["first"]`)
+
+	pDefault, err := jsondiff.ImportPatchJSON(patchRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pDefault.ApplyJSON(doc); !errors.Is(err, jsondiff.ErrInvalidArrayIndex) {
+		t.Fatalf("without flag: expected ErrInvalidArrayIndex, got %v", err)
+	}
+
+	pTolerate, err := jsondiff.ImportPatchJSON(patchRaw, jsondiff.WithPatchFlags(jsondiff.PatchTolerateAssociativeArrays))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pTolerate.ApplyJSON(doc)
+	if err != nil {
+		t.Fatalf("with flag: unexpected error: %v", err)
+	}
+	if string(out) != `{"0":"first","extra":99}` {
+		t.Errorf("with flag: got %s, want {\"0\":\"first\",\"extra\":99}", out)
 	}
 }

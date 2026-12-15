@@ -2,8 +2,10 @@ package jsondiff
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 )
 
@@ -17,8 +19,9 @@ const (
 	// PHP equivalent: JsonPatch::STRICT_MODE.
 	PatchStrictMode PatchFlag = 2
 
-	// PatchTolerateAssociativeArrays mirrors PHP's TOLERATE_ASSOCIATIVE_ARRAYS
-	// flag.
+	// PatchTolerateAssociativeArrays allows adding a non-numeric key to a
+	// non-empty JSON array by converting the array into an ordered [*Object]
+	// keyed by existing integer indices.
 	// PHP equivalent: JsonPatch::TOLERATE_ASSOCIATIVE_ARRAYS.
 	PatchTolerateAssociativeArrays PatchFlag = 8
 )
@@ -138,11 +141,16 @@ func resolvePatchConfig(opts []PatchOption) (patchConfig, error) {
 }
 
 // Patch represents an RFC 6902 JSON Patch document.
+//
+// A [*Patch] is not safe for concurrent mutation via [Patch.Op] or
+// [Patch.SetFlags]; once constructed, concurrent [Patch.Apply] calls are safe
+// provided callers do not mutate operation values externally.
 // PHP equivalent: Swaggest\JsonDiff\JsonPatch.
 type Patch struct {
 	flags      PatchFlag
 	limits     Limits
 	operations []Operation
+	buildErr   error
 }
 
 // NewPatch creates an empty [*Patch].
@@ -158,7 +166,8 @@ func NewPatch(opts ...PatchOption) (*Patch, error) {
 	}, nil
 }
 
-// SetFlags sets patch flags on p and returns p.
+// SetFlags sets patch flags on p and returns p. Calling SetFlags on a nil
+// receiver returns nil.
 // PHP equivalent: JsonPatch::setFlags.
 func (p *Patch) SetFlags(flags PatchFlag) *Patch {
 	if p == nil {
@@ -168,14 +177,60 @@ func (p *Patch) SetFlags(flags PatchFlag) *Patch {
 	return p
 }
 
-// Op appends an [Operation] to p and returns p.
+// Op appends an [Operation] to p up to [Limits.MaxPatchOps] and returns p.
+// If appending would exceed [Limits.MaxPatchOps], the operation is rejected,
+// [Patch.Err] records [ErrMaxPatchOpsExceeded], and subsequent [Patch.Apply],
+// [Patch.MarshalJSON], and [Patch.Validate] calls return that error.
 // PHP equivalent: JsonPatch::op.
 func (p *Patch) Op(op Operation) *Patch {
 	if p == nil {
 		return nil
 	}
+	if p.buildErr != nil {
+		return p
+	}
+	limits := p.limits
+	if limits == (Limits{}) {
+		limits = DefaultLimits()
+	}
+	if len(p.operations) >= limits.MaxPatchOps {
+		p.buildErr = ErrMaxPatchOpsExceeded
+		return p
+	}
 	p.operations = append(p.operations, op)
 	return p
+}
+
+// Err returns any builder error recorded on p (such as [ErrMaxPatchOpsExceeded]
+// when [Patch.Op] exceeded [Limits.MaxPatchOps]).
+func (p *Patch) Err() error {
+	if p == nil {
+		return fmtInvalidNil("Patch")
+	}
+	return p.buildErr
+}
+
+// Validate checks p's builder state, operation count, and strict RFC 6901
+// pointer syntax on every operation's Path (and From for move/copy).
+func (p *Patch) Validate() error {
+	limits, err := p.effectiveLimits()
+	if err != nil {
+		return err
+	}
+	if len(p.operations) > limits.MaxPatchOps {
+		return ErrMaxPatchOpsExceeded
+	}
+	for i, op := range p.operations {
+		if _, err := splitPathWithLimits(op.Path, limits); err != nil {
+			return &PathError{Message: err.Error(), Operation: op, Field: "path", OpIndex: i, Cause: err}
+		}
+		if op.Op == OpMove || op.Op == OpCopy {
+			if _, err := splitPathWithLimits(op.From, limits); err != nil {
+				return &PathError{Message: err.Error(), Operation: op, Field: "from", OpIndex: i, Cause: err}
+			}
+		}
+	}
+	return nil
 }
 
 // Operations returns a shallow copy of p's operations.
@@ -195,16 +250,25 @@ func (p *Patch) Len() int {
 }
 
 // ImportPatch parses a slice of patch operation objects ([]any of *Object or
-// map[string]any) into a [*Patch], validating required fields, field types,
-// operation names, and [Limits.MaxPatchOps].
+// map[string]any) into a [*Patch], checking slice length against
+// [Limits.MaxPatchOps] before cloning and validating required fields, field
+// types, and operation names.
 // PHP equivalent: Swaggest\JsonDiff\JsonPatch::import.
 func ImportPatch(data any, opts ...PatchOption) (*Patch, error) {
 	cfg, err := resolvePatchConfig(opts)
 	if err != nil {
 		return nil, err
 	}
+	// Check operation count BEFORE normalizing/cloning the slice.
+	list, ok := data.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: patch must be a JSON array", ErrInvalidPatchOp)
+	}
+	if len(list) > cfg.limits.MaxPatchOps {
+		return nil, ErrMaxPatchOpsExceeded
+	}
 	b := newBudget(cfg.limits)
-	norm, err := normalizeValue(data, b, 0)
+	norm, err := normalizeValue(list, b, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -212,18 +276,118 @@ func ImportPatch(data any, opts ...PatchOption) (*Patch, error) {
 }
 
 // ImportPatchJSON decodes a JSON array of RFC 6902 patch operations under
-// [Limits] and validates them into a [*Patch].
+// [Limits], rejecting duplicate keys on patch operation objects and stopping
+// immediately if the operation count exceeds [Limits.MaxPatchOps].
 // PHP equivalent: JsonPatch::import(json_decode($json)).
 func ImportPatchJSON(data []byte, opts ...PatchOption) (*Patch, error) {
 	cfg, err := resolvePatchConfig(opts)
 	if err != nil {
 		return nil, err
 	}
-	norm, err := parseJSONWithLimits(data, cfg.limits)
+	norm, err := decodePatchJSONStrict(data, cfg.limits)
 	if err != nil {
 		return nil, err
 	}
 	return importPatchNormalized(norm, cfg)
+}
+
+// decodePatchJSONStrict parses a raw RFC 6902 patch JSON array streamingly:
+//   - enforces MaxDocumentBytes before reading;
+//   - stops immediately when operation count exceeds MaxPatchOps;
+//   - rejects duplicate member keys on each patch operation object (RFC 6902 A.13);
+//   - rejects trailing tokens after the closing ']'.
+func decodePatchJSONStrict(data []byte, limits Limits) ([]any, error) {
+	if len(data) > limits.MaxDocumentBytes {
+		return nil, ErrDocumentTooLarge
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '[' {
+		return nil, fmt.Errorf("%w: patch must be a JSON array", ErrInvalidPatchOp)
+	}
+
+	b := newBudget(limits)
+	if err := b.checkDepth(1); err != nil {
+		return nil, err
+	}
+	if err := b.chargeNode(16); err != nil {
+		return nil, err
+	}
+
+	ops := make([]any, 0)
+	for dec.More() {
+		if len(ops) >= limits.MaxPatchOps {
+			return nil, ErrMaxPatchOpsExceeded
+		}
+		opTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+		}
+		opDelim, ok := opTok.(json.Delim)
+		if !ok || opDelim != '{' {
+			return nil, fmt.Errorf("%w: Invalid patch operation - should be a JSON object", ErrInvalidPatchOp)
+		}
+		if err := b.checkDepth(2); err != nil {
+			return nil, err
+		}
+		if err := b.chargeNode(16); err != nil {
+			return nil, err
+		}
+
+		obj := NewObject()
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: expected string object key", ErrInvalidJSON)
+			}
+			if _, dup := seen[key]; dup {
+				return nil, fmt.Errorf("%w: duplicate member %q in patch operation", ErrInvalidPatchOp, key)
+			}
+			seen[key] = struct{}{}
+			if err := b.chargeBytes(len(key)); err != nil {
+				return nil, err
+			}
+			val, err := decodeTokenValue(dec, b, 2)
+			if err != nil {
+				return nil, err
+			}
+			obj.Set(key, val)
+		}
+		endObj, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+		}
+		if d, ok := endObj.(json.Delim); !ok || d != '}' {
+			return nil, fmt.Errorf("%w: expected '}'", ErrInvalidJSON)
+		}
+		ops = append(ops, obj)
+	}
+
+	endArr, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+	}
+	if d, ok := endArr.(json.Delim); !ok || d != ']' {
+		return nil, fmt.Errorf("%w: expected ']'", ErrInvalidJSON)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+		}
+		return nil, fmt.Errorf("%w: unexpected trailing token", ErrInvalidJSON)
+	}
+	return ops, nil
 }
 
 func importPatchNormalized(norm any, cfg patchConfig) (*Patch, error) {
@@ -314,7 +478,7 @@ func importPatchNormalized(norm any, cfg patchConfig) (*Patch, error) {
 }
 
 // Export converts p into a slice of ordered [*Object] values suitable for JSON
-// encoding or diffing.
+// encoding or diffing. Returns an empty slice if p is nil.
 // PHP equivalent: Swaggest\JsonDiff\JsonPatch::export.
 func (p *Patch) Export() []any {
 	if p == nil {
@@ -327,22 +491,25 @@ func (p *Patch) Export() []any {
 	return out
 }
 
-// MarshalJSON encodes p as an RFC 6902 JSON Patch array.
+// MarshalJSON encodes p as an RFC 6902 JSON Patch array bounded by p's [Limits].
 // PHP equivalent: Swaggest\JsonDiff\JsonPatch::jsonSerialize.
 func (p *Patch) MarshalJSON() ([]byte, error) {
 	if p == nil {
 		return []byte("[]"), nil
 	}
-	var buf bytes.Buffer
-	if err := writeJSONValue(&buf, p.Export(), 0, DefaultMaxDepth*4); err != nil {
+	limits, err := p.effectiveLimits()
+	if err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return MarshalJSONWithLimits(p, limits)
 }
 
 func (p *Patch) effectiveLimits() (Limits, error) {
 	if p == nil {
 		return Limits{}, fmtInvalidNil("Patch")
+	}
+	if p.buildErr != nil {
+		return Limits{}, p.buildErr
 	}
 	limits := p.limits
 	if limits == (Limits{}) {
@@ -367,15 +534,16 @@ func (p *Patch) Apply(doc any) (any, error) {
 
 // ApplyContinueOnError applies every operation in p to a bounded deep copy of
 // doc, collecting non-fatal operation errors and continuing to subsequent
-// operations. Resource-limit and configuration errors still stop execution
-// immediately to protect the process.
+// operations. Each individual operation is transactional (for example, a move
+// whose destination fails leaves its source intact in the working document).
+// Resource-limit and configuration errors still stop execution immediately.
 // PHP equivalent: $patch->apply($original, false).
 func (p *Patch) ApplyContinueOnError(doc any) (any, []error) {
 	return p.applyInternal(doc, false)
 }
 
 // ApplyJSON parses doc under p's [Limits], applies p atomically, and marshals
-// the patched document back to JSON.
+// the patched document back to JSON bounded by [Limits.MaxDocumentBytes].
 func (p *Patch) ApplyJSON(doc []byte) ([]byte, error) {
 	limits, err := p.effectiveLimits()
 	if err != nil {
@@ -389,7 +557,7 @@ func (p *Patch) ApplyJSON(doc []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return MarshalJSON(patched)
+	return MarshalJSONWithLimits(patched, limits)
 }
 
 func (p *Patch) applyInternal(doc any, stopOnError bool) (any, []error) {
@@ -412,9 +580,8 @@ func (p *Patch) applyInternal(doc any, stopOnError bool) (any, []error) {
 
 	for opIndex, op := range p.operations {
 		pointerField := "path"
-		nextDoc, opErr := p.applyOne(current, op, opIndex, ptrFlags, b, limits, &pointerField)
+		nextDoc, opErr := p.applyOne(current, op, opIndex, ptrFlags, b, limits, stopOnError, &pointerField)
 		if opErr != nil {
-			// Always stop immediately on resource exhaustion or invalid config/value.
 			if isResourceLimitError(opErr) {
 				if stopOnError {
 					return nil, []error{opErr}
@@ -442,6 +609,7 @@ func (p *Patch) applyOne(
 	ptrFlags PointerFlag,
 	b *budget,
 	limits Limits,
+	stopOnError bool,
 	pointerField *string,
 ) (any, error) {
 	*pointerField = "path"
@@ -452,7 +620,8 @@ func (p *Patch) applyOne(
 
 	switch op.Op {
 	case OpAdd:
-		valCopy, err := cloneValue(op.Value, b, 0)
+		// Clone at destination depth so len(pathItems) + subtreeHeight(val) <= MaxDepth.
+		valCopy, err := cloneValue(op.Value, b, len(pathItems))
 		if err != nil {
 			return current, err
 		}
@@ -468,8 +637,9 @@ func (p *Patch) applyOne(
 		if err != nil {
 			return current, err
 		}
-		// Deep copy with shared budget so repeated copy ops cannot blow up memory.
-		valCopy, err := cloneValue(val, b, 0)
+		// Deep copy with shared budget at destination depth so repeated copy ops
+		// cannot blow up memory or combine depths beyond MaxDepth.
+		valCopy, err := cloneValue(val, b, len(pathItems))
 		if err != nil {
 			return current, err
 		}
@@ -490,17 +660,34 @@ func (p *Patch) applyOne(
 		if err != nil {
 			return current, err
 		}
-		// Work on a clone only if needed for rollback on add failure when continue-on-error.
-		// First remove from source; if target add fails, keep current unchanged on error!
-		removedDoc, _, err := pointerRemoveInPlace(current, fromItems, ptrFlags, 0, limits)
+		// Check combined destination depth before mutating.
+		if err := checkSubtreeDepth(val, len(pathItems), limits.MaxDepth, b); err != nil {
+			return current, err
+		}
+		if slices.Equal(fromItems, pathItems) {
+			return current, nil
+		}
+		removedDoc, _, err := pointerRemoveInPlace(current, fromItems, ptrFlags, 0, b)
 		if err != nil {
 			return current, err
 		}
 		*pointerField = "path"
-		return pointerAddInPlace(removedDoc, pathItems, val, ptrFlags, b, 0)
+		addedDoc, addErr := pointerAddInPlace(removedDoc, pathItems, val, ptrFlags, b, 0)
+		if addErr != nil {
+			if !stopOnError && !isResourceLimitError(addErr) {
+				// Roll back the source removal so failed moves remain transactional
+				// in ApplyContinueOnError.
+				restored, rErr := pointerAddInPlace(removedDoc, fromItems, val, ptrFlags, newBudget(limits), 0)
+				if rErr == nil {
+					return restored, addErr
+				}
+			}
+			return current, addErr
+		}
+		return addedDoc, nil
 
 	case OpRemove:
-		updated, _, err := pointerRemoveInPlace(current, pathItems, ptrFlags, 0, limits)
+		updated, _, err := pointerRemoveInPlace(current, pathItems, ptrFlags, 0, b)
 		if err != nil {
 			return current, err
 		}
@@ -510,18 +697,12 @@ func (p *Patch) applyOne(
 		if _, err := pointerGetNormalized(current, pathItems, limits); err != nil {
 			return current, err
 		}
-		valCopy, err := cloneValue(op.Value, b, 0)
+		// Clone at destination depth before replacing in place.
+		valCopy, err := cloneValue(op.Value, b, len(pathItems))
 		if err != nil {
 			return current, err
 		}
-		if len(pathItems) == 0 {
-			return valCopy, nil
-		}
-		afterRemove, _, err := pointerRemoveInPlace(current, pathItems, ptrFlags, 0, limits)
-		if err != nil {
-			return current, err
-		}
-		return pointerAddInPlace(afterRemove, pathItems, valCopy, ptrFlags, b, 0)
+		return pointerReplaceInPlace(current, pathItems, valCopy, 0, b)
 
 	case OpTest:
 		actual, err := pointerGetNormalized(current, pathItems, limits)
@@ -532,14 +713,11 @@ func (p *Patch) applyOne(
 		if err != nil {
 			return current, err
 		}
-		diff, err := runDiffNormalized(expected, actual, diffConfig{
-			flags:  StopOnDiff | SkipJSONPatch | SkipJSONMergePatch,
-			limits: limits,
-		})
+		equal, err := jsonDeepEqual(expected, actual, b, 0)
 		if err != nil {
 			return current, err
 		}
-		if diff.DiffCnt() != 0 {
+		if !equal {
 			return current, &TestFailedError{
 				Operation:   op,
 				ActualValue: actual,
@@ -570,6 +748,7 @@ func isResourceLimitError(err error) bool {
 		errors.Is(err, ErrDocumentTooLarge) ||
 		errors.Is(err, ErrMaxPatchOpsExceeded) ||
 		errors.Is(err, ErrMaxNodesExceeded) ||
+		errors.Is(err, ErrWorkLimitExceeded) ||
 		errors.Is(err, ErrPathTooLong) ||
 		errors.Is(err, ErrInvalidConfig) ||
 		errors.Is(err, ErrInvalidValue)

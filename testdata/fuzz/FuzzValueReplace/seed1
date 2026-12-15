@@ -1,0 +1,5 @@
+go test fuzz v1
+[]byte("{\"data\":[{\"a\":\"b\"}]}")
+string(".*/data/.*")
+string("b")
+string("B")

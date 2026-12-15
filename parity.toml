@@ -244,6 +244,7 @@ upstream = "JsonPatch::op(OpPath $op) builder for add, remove, replace, move, co
 status = "covered"
 core = true
 tests = [
+  "conformance_test.go::TestPatchOpBuilderAllSixOps",
   "core_test.go::TestJsonPatchImportErrorsAndApply",
 ]
 
@@ -345,9 +346,9 @@ id = "patch.flags.tolerate_associative_arrays"
 upstream = "JsonPatch::TOLERATE_ASSOCIATIVE_ARRAYS"
 status = "diverged"
 core = false
-reason = "Go distinguishes maps and *Object from slices ([]any) at the type level, so PHP associative-array coercion does not apply; jsondiff.PatchTolerateAssociativeArrays is accepted as a no-op."
+reason = "Go separates maps and *Object from slices ([]any) at the type level; PatchTolerateAssociativeArrays allows adding non-numeric keys to a non-empty slice by converting it into an ordered *Object rather than using PHP associative arrays."
 tests = [
-  "conformance_test.go::TestTolerateAssociativeArraysFlagsAccepted",
+  "conformance_test.go::TestPatchTolerateAssociativeArraysEnabledVsDisabled",
 ]
 
 # ---------------------------------------------------------------------------

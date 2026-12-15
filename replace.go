@@ -46,6 +46,10 @@ func WithReplaceLimits(limits Limits) ReplaceOption {
 
 // ValueReplacer recursively replaces all JSON nodes equal to Search with
 // Replace, optionally restricted to JSON Pointer paths matching a regex filter.
+//
+// Because [ValueReplacer.Process] records [ValueReplacer.AffectedPaths] on the
+// receiver, a single [*ValueReplacer] is not safe for concurrent Process calls
+// without external synchronization.
 // PHP equivalent: Swaggest\JsonDiff\JsonValueReplace.
 type ValueReplacer struct {
 	search        any
@@ -98,14 +102,16 @@ func NewValueReplacer(search, replace any, opts ...ReplaceOption) (*ValueReplace
 }
 
 // Process returns a new JSON value with every node matching Search replaced by
-// a deep copy of Replace. Affected paths can then be read via [ValueReplacer.AffectedPaths].
+// a deep copy of Replace. Retained nodes, replacement clones, and recorded
+// affected paths all share one resource budget. Affected paths are reset per
+// Process call and can be read via [ValueReplacer.AffectedPaths].
 // PHP equivalent: Swaggest\JsonDiff\JsonValueReplace::process.
 func (r *ValueReplacer) Process(data any) (any, error) {
 	if r == nil {
 		return nil, fmtInvalidNil("ValueReplacer")
 	}
-	b := newBudget(r.limits)
-	normData, err := normalizeValue(data, b, 0)
+	inBudget := newBudget(r.limits)
+	normData, err := normalizeValue(data, inBudget, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -136,8 +142,21 @@ func (r *ValueReplacer) processNode(data any, path string, b *budget, depth int)
 
 	if !isContainer(data) {
 		if check && strictScalarEqual(data, r.search) {
+			if err := b.chargeBytes(len(path) + 8); err != nil {
+				return nil, err
+			}
 			r.affectedPaths = append(r.affectedPaths, path)
 			return cloneValue(r.replace, b, depth)
+		}
+		// Charge retained scalar in output budget.
+		if s, ok := data.(string); ok {
+			if err := b.chargeNode(len(s) + 8); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := b.chargeNode(8); err != nil {
+				return nil, err
+			}
 		}
 		return data, nil
 	}
@@ -151,6 +170,9 @@ func (r *ValueReplacer) processNode(data any, path string, b *budget, depth int)
 			return nil, err
 		}
 		if diff.DiffCnt() == 0 {
+			if err := b.chargeBytes(len(path) + 8); err != nil {
+				return nil, err
+			}
 			r.affectedPaths = append(r.affectedPaths, path)
 			return cloneValue(r.replace, b, depth)
 		}
@@ -158,11 +180,20 @@ func (r *ValueReplacer) processNode(data any, path string, b *budget, depth int)
 
 	switch node := data.(type) {
 	case *Object:
+		if err := b.chargeNode(16); err != nil {
+			return nil, err
+		}
+		if err := b.preflightChildren(len(node.entries)); err != nil {
+			return nil, err
+		}
 		out := &Object{
 			entries: make([]Entry, 0, len(node.entries)),
 			index:   make(map[string]int, len(node.entries)),
 		}
 		for _, e := range node.entries {
+			if err := b.chargeBytes(len(e.Key)); err != nil {
+				return nil, err
+			}
 			childPath := path + "/" + EscapeSegment(e.Key, false)
 			updated, err := r.processNode(e.Value, childPath, b, depth+1)
 			if err != nil {
@@ -173,6 +204,12 @@ func (r *ValueReplacer) processNode(data any, path string, b *budget, depth int)
 		return out, nil
 
 	case []any:
+		if err := b.chargeNode(16); err != nil {
+			return nil, err
+		}
+		if err := b.preflightChildren(len(node)); err != nil {
+			return nil, err
+		}
 		out := make([]any, len(node))
 		for i, item := range node {
 			childPath := path + "/" + strconv.Itoa(i)

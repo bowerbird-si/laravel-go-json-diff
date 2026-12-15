@@ -21,8 +21,10 @@ Every entry point enforces `jsondiff.Limits` fail-closed (zero or negative value
 
 ### Key controls
 
-- **Copy-bomb prevention:** `Patch.Apply` and `Patch.ApplyContinueOnError` maintain a shared cumulative node and byte budget across all operations. Repeated `copy` operations abort immediately with `ErrMaxNodesExceeded` or `ErrDocumentTooLarge` before unbounded allocation occurs, even in continue-on-error mode.
-- **Atomicity and isolation:** `Patch.Apply`, `ApplyMergePatch`, `PointerAdd`, `PointerRemove`, and `ValueReplacer.Process` operate on normalized deep copies and never mutate caller-owned inputs.
+- **Copy-bomb, output, and work budgets:** `Patch.Apply`, `Patch.ApplyContinueOnError`, `ApplyMergePatch`, `ValueReplacer.Process`, `Hasher.XorHash`, `Diff`, and `MarshalJSONWithLimits` enforce shared node, byte, path, and work-step budgets. Repeated `copy` operations, wide-container shifts, and oversized serialized outputs abort with `ErrMaxNodesExceeded`, `ErrDocumentTooLarge`, or `ErrWorkLimitExceeded`, even in continue-on-error mode.
+- **Combined depth enforcement:** `Patch` insertions (`add`, `replace`, `copy`, `move`) and `PointerAdd` check destination path depth plus inserted subtree height against `MaxDepth`.
+- **Atomicity and transactional continue-on-error:** `Patch.Apply`, `ApplyMergePatch`, `PointerAdd`, `PointerRemove`, and `ValueReplacer.Process` never mutate caller-owned inputs, and `ApplyContinueOnError` rolls back failed `move` removals so later operations do not observe partial deletions.
+- **Strict RFC 6901 / RFC 6902 validation:** `ImportPatchJSON` rejects duplicate member keys on patch operation objects and stops parsing immediately above `MaxPatchOps`. `SplitPath` rejects invalid UTF-8, invalid tilde escapes, and malformed `%XX` escapes in URI fragments. RFC 6902 `test` enforces type-aware equality (`{}` != `[]`) with exact numeric comparison (`1` == `1.0`).
 - **O(1) sparse array fallback:** Under `PointerRecursiveKeyCreation`, large numeric indices beyond array length fall back to a sparse `*Object` rather than allocating an oversized slice.
 - **Linear-time regexes:** `ValueReplacer` uses Go's RE2 `regexp` engine with `MaxPatternLength`, preventing catastrophic backtracking.
 - **Sanitized Laravel validation errors:** `laraveljsondiff.PatchRule()` and `PointerRule()` return generic validation templates (`:attribute must be a valid ...`) without exposing internal document contents.
@@ -34,7 +36,7 @@ Every entry point enforces `jsondiff.Limits` fail-closed (zero or negative value
 ## Application responsibilities
 
 - **Cap HTTP request bodies at the transport layer** (for example with `http.MaxBytesReader`) before reading raw patch payloads into memory.
-- **Authorize patch paths explicitly** before calling `Patch.Apply` or `ApplyPatchJSON`. RFC 6902 allows patching any path in a document, including privileged fields like `/role`, `/permissions`, or `/id`; inspect `patch.Operations()` against an explicit path allowlist as shown in [Cookbook Recipe 1](cookbook.md#recipe-1-authorized-rfc-6902-json-patch-http-endpoint).
+- **Authorize BOTH `op.Path` and `op.From` on decoded segments** before calling `Patch.Apply` or `ApplyPatchJSON`. RFC 6902 `copy` can read outside your destination prefix (`from: "/secrets"` or `from: ""`) and `move` can delete protected sources (`from: "/role"`); decode every pointer with `SplitPath` and check operation-specific read, write, and delete permissions as shown in [Cookbook Recipe 1](cookbook.md#recipe-1-authorized-rfc-6902-json-patch-http-endpoint).
 - **Tighten limits for public endpoints**: lower `MaxPatchOps`, `MaxDocumentBytes`, and `MaxDepth` (or chain `PatchRule().MaxOps(50)`) to fit your endpoint's expected payload size.
 
 ## Reporting vulnerabilities

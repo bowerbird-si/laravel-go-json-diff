@@ -81,14 +81,15 @@
 The Go fuzz targets in `fuzz_test.go` ship with committed seed corpora under `testdata/fuzz/`:
 
 1. `FuzzParseJSON`: arbitrary JSON byte inputs, checking bounded parsing and round-trip marshaling without panics.
-2. `FuzzSplitPath`: arbitrary JSON Pointer strings (both JSON String and URI Fragment forms), checking parsing and `BuildPath` round-trips.
-3. `FuzzPatchApply`: arbitrary `(documentJSON, patchJSON)` pairs under strict limits, checking import and `ApplyJSON` for panics or resource runaway.
+2. `FuzzSplitPath`: arbitrary JSON Pointer strings (both JSON String and URI Fragment forms), checking strict escape validation and `BuildPath` round-trips.
+3. `FuzzPatchApply`: arbitrary `(documentJSON, patchJSON)` pairs under strict limits, checking import, `ApplyJSON`, caller isolation, and `ApplyContinueOnError`.
 4. `FuzzMergePatchApply`: arbitrary `(documentJSON, mergePatchJSON)` pairs under strict limits.
 5. `FuzzDiffJSON`: arbitrary `(originalJSON, updatedJSON, flags)` triples under strict limits across all `DiffOption` combinations.
+6. `FuzzValueReplace`: arbitrary `(documentJSON, pattern, replacement)` inputs exercising untrusted RE2 pattern compilation, length bounds, and bounded replacement output.
 
 ## Residual Risks and Application Responsibilities
 
 - Applications accepting HTTP `PATCH` payloads should still enforce HTTP request body size limits (`http.MaxBytesReader`) at the transport layer before buffering request bodies in memory.
-- Applications exposing RFC 6902 or RFC 7396 patching on domain models should authorize which paths a caller is allowed to modify (for example, disallowing patches targeting `/role`, `/permissions`, or `/id`) before or after applying the patch.
+- Applications exposing RFC 6902 or RFC 7396 patching on domain models must authorize decoded segments for both `op.Path` and `op.From` (preventing `copy` reads and `move` deletes of protected fields such as `/role`, `/permissions`, `/id`, or `""`) before applying the patch.
 - Do not use `Hasher.XorHash` for cryptographic hashing, signatures, or security-sensitive deduplication.
 - Report vulnerabilities privately following [SECURITY.md](../SECURITY.md).

@@ -37,7 +37,8 @@ const (
 	SkipJSONMergePatch DiffOption = 16
 
 	// TolerateAssociativeArrays mirrors PHP's TOLERATE_ASSOCIATIVE_ARRAYS flag.
-	// In Go, map[string]any and *Object are already distinct from []any.
+	// In Go, map[string]any and *Object are already distinct from []any, so this
+	// flag is accepted as a no-op during diffing.
 	// PHP equivalent: JsonDiff::TOLERATE_ASSOCIATIVE_ARRAYS.
 	TolerateAssociativeArrays DiffOption = 32
 
@@ -52,8 +53,8 @@ const (
 	SkipTestOps DiffOption = 128
 )
 
-// Option configures [New], [DiffJSON], [NewHasher], [ApplyMergePatch], and
-// [ApplyMergePatchJSON].
+// Option configures [New], [DiffJSON], [NewHasher], [ApplyMergePatch],
+// [ApplyMergePatchJSON], and [MergePatch].
 type Option func(*diffConfig)
 
 type diffConfig struct {
@@ -153,9 +154,6 @@ func New(original, updated any, opts ...Option) (*Diff, error) {
 		return nil, err
 	}
 
-	// Each input normalization uses its own parse/clone budget so two valid
-	// documents do not falsely crowd each other, while output materialization
-	// shares a fresh bounded budget.
 	bOrig := newBudget(cfg.limits)
 	normOrig, err := normalizeValue(original, bOrig, 0)
 	if err != nil {
@@ -354,7 +352,10 @@ func (d *Diff) Patch() *Patch {
 	return d.patch
 }
 
-// MergePatch returns the RFC 7396 JSON Merge Patch value for the diff.
+// MergePatch returns the JSON Merge Patch value produced by the diff.
+// For strict RFC 7396 round-trip generation (including unchanged non-object
+// targets and whole-array replacements), see the standalone [MergePatch]
+// function.
 // PHP equivalent: JsonDiff::getMergePatch.
 func (d *Diff) MergePatch() any {
 	if d == nil {
@@ -369,6 +370,9 @@ func (d *Diff) emitPatchOp(op Operation) error {
 	}
 	if len(d.patch.operations) >= d.limits.MaxPatchOps {
 		return ErrMaxPatchOpsExceeded
+	}
+	if err := d.budget.chargeBytes(len(op.Path) + len(op.From) + 16); err != nil {
+		return err
 	}
 	d.patch.operations = append(d.patch.operations, op)
 	return nil
@@ -407,8 +411,6 @@ func (sa *sparseArray) toJSONValue() any {
 	if sa == nil {
 		return []any{}
 	}
-	// If keys are strictly 0, 1, ..., len-1 in order, return a JSON array;
-	// otherwise return an *Object matching PHP json_encode of sparse arrays.
 	dense := true
 	for i, k := range sa.keys {
 		if k != i {
@@ -437,6 +439,9 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 	if err := d.budget.checkDepth(depth); err != nil {
 		return nil, err
 	}
+	if err := d.budget.chargeWork(1); err != nil {
+		return nil, err
+	}
 
 	merge := (d.options & SkipJSONMergePatch) == 0
 	addTestOps := (d.options & SkipTestOps) == 0
@@ -447,6 +452,9 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 			d.modifiedCnt++
 			if (d.options & StopOnDiff) != 0 {
 				return nil, nil
+			}
+			if err := d.budget.chargeBytes(len(d.path) + 8); err != nil {
+				return nil, err
 			}
 			d.modifiedPaths = append(d.modifiedPaths, d.path)
 
@@ -499,6 +507,9 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 			}
 
 			if (d.options & CollectModifiedDiff) != 0 {
+				if err := d.budget.chargeBytes(len(d.path) + 16); err != nil {
+					return nil, err
+				}
 				d.modifiedDiff = append(d.modifiedDiff, ModifiedPathDiff{
 					Path:     d.path,
 					Original: original,
@@ -525,7 +536,6 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 		}
 	}
 
-	// Build working view of updated's keys/values so we can track unmatched additions.
 	type keyVal struct {
 		strKey string
 		intKey int
@@ -547,27 +557,25 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 		}
 	}
 
-	var newRemainingObj *Object
+	// Build O(1) lookup + O(N) matched tracking for updated's entries so we
+	// never call Object.Delete in a loop (eliminates O(N^2) wide-object scaling).
+	var newEntries []Entry
+	var newIndex map[string]int
 	if newIsArray {
-		// Copy sparse map so we can delete matched keys while preserving newSparse for merge patch.
-		newRemainingObj = &Object{
-			entries: make([]Entry, 0, len(newSparse.keys)),
-			index:   make(map[string]int, len(newSparse.keys)),
-		}
-		for _, k := range newSparse.keys {
-			newRemainingObj.Set(strconv.Itoa(k), newSparse.values[k])
+		newEntries = make([]Entry, len(newSparse.keys))
+		newIndex = make(map[string]int, len(newSparse.keys))
+		for i, k := range newSparse.keys {
+			ks := strconv.Itoa(k)
+			newEntries[i] = Entry{Key: ks, Value: newSparse.values[k]}
+			newIndex[ks] = i
 		}
 	} else {
 		newObj := updated.(*Object)
-		newRemainingObj = &Object{
-			entries: make([]Entry, len(newObj.entries)),
-			index:   make(map[string]int, len(newObj.entries)),
-		}
-		copy(newRemainingObj.entries, newObj.entries)
-		for i, e := range newObj.entries {
-			newRemainingObj.index[e.Key] = i
-		}
+		newEntries = newObj.entries
+		newIndex = newObj.index
 	}
+	matchedNew := make([]bool, len(newEntries))
+	matchedCount := 0
 
 	// Handle array <-> object replacement for merge patch (JsonDiff.php:325-331).
 	if merge && newIsArray && !origIsArray {
@@ -596,7 +604,6 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 	diffCntBefore := d.DiffCnt()
 	removedOffset := 0
 
-	// Preserve output order in newOrdered.
 	var newOrderedObj *Object
 	var newOrderedArr *sparseArray
 	if newIsArray {
@@ -630,25 +637,28 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 		d.path = nextPath
 		d.pathItems = append(d.pathItems, actualKeyStr)
 
-		newVal, exists := newRemainingObj.Get(origEntry.strKey)
-		if exists {
-			childRes, err := d.process(origEntry.val, newVal, depth+1)
+		if idx, exists := newIndex[origEntry.strKey]; exists {
+			matchedNew[idx] = true
+			matchedCount++
+			childRes, err := d.process(origEntry.val, newEntries[idx].Value, depth+1)
 			if err != nil {
 				return nil, err
 			}
 			if newIsArray {
-				if idx, ok := parseArrayIndexStrict(origEntry.strKey); ok {
-					newOrderedArr.keys = append(newOrderedArr.keys, idx)
-					newOrderedArr.values[idx] = childRes
+				if arrIdx, ok := parseArrayIndexStrict(origEntry.strKey); ok {
+					newOrderedArr.keys = append(newOrderedArr.keys, arrIdx)
+					newOrderedArr.values[arrIdx] = childRes
 				}
 			} else {
 				newOrderedObj.Set(origEntry.strKey, childRes)
 			}
-			newRemainingObj.Delete(origEntry.strKey)
 		} else {
 			d.removedCnt++
 			if (d.options & StopOnDiff) != 0 {
 				return nil, nil
+			}
+			if err := d.budget.chargeBytes(len(d.path) + 8); err != nil {
+				return nil, err
 			}
 			d.removedPaths = append(d.removedPaths, d.path)
 			if origIsArray {
@@ -681,9 +691,12 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 		d.pathItems = savedPathItems
 	}
 
-	// Match JsonDiff.php:378-380:
-	// if ($merge && $isArray && $this->addedCnt + $this->modifiedCnt + $this->removedCnt > $diffCnt)
-	if merge && origIsArray && d.DiffCnt() > diffCntBefore {
+	hasAdditions := matchedCount < len(newEntries)
+
+	// RFC 7396 arrays are replaced as whole values. Replace once here whenever
+	// an array changed (removal, modification, or addition) and disable per-item
+	// merge additions below so appends never corrupt the replaced array.
+	if merge && origIsArray && (d.DiffCnt() > diffCntBefore || hasAdditions) {
 		var mergeTarget any = updated
 		if newIsArray {
 			mergeTarget = newSparse.toJSONValue()
@@ -696,10 +709,14 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		merge = false
 	}
 
 	// Additions (keys remaining in updated that were not in original).
-	for _, e := range newRemainingObj.entries {
+	for i, e := range newEntries {
+		if matchedNew[i] {
+			continue
+		}
 		d.addedCnt++
 		if (d.options & StopOnDiff) != 0 {
 			return nil, nil
@@ -715,6 +732,9 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 
 		addPath := d.path + "/" + EscapeSegment(e.Key, uriFragment)
 		if err := d.budget.checkPath(addPath); err != nil {
+			return nil, err
+		}
+		if err := d.budget.chargeBytes(len(addPath) + 8); err != nil {
 			return nil, err
 		}
 		addPathItems := make([]string, len(d.pathItems)+1)
@@ -758,8 +778,8 @@ func (d *Diff) process(original, updated any, depth int) (any, error) {
 	return newOrderedObj, nil
 }
 
-// phpArrayKey converts a JSON value (other than array/null) to its PHP array
-// key string equivalent for uniqueKey matching in rearrangeArray.
+// phpUniqueKeyValue converts a JSON value (other than array/null) to its PHP
+// array key string equivalent for uniqueKey matching in rearrangeArray.
 func (d *Diff) phpUniqueKeyValue(v any) (string, bool, error) {
 	switch x := v.(type) {
 	case nil:
@@ -783,7 +803,6 @@ func (d *Diff) phpUniqueKeyValue(v any) (string, bool, error) {
 	case int64:
 		return "k:" + strconv.FormatInt(x, 10), true, nil
 	case float64:
-		// PHP casts float array keys to int by truncation.
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return "", false, ErrInvalidValue
 		}
@@ -808,13 +827,21 @@ func (d *Diff) rearrangeArray(original, updated []any) (*sparseArray, error) {
 	var uniqueIdx map[string]int
 
 	for _, entry := range first.entries {
+		if err := d.budget.chargeWork(1); err != nil {
+			return nil, err
+		}
 		if _, isArr := entry.Value.([]any); isArr {
 			continue
 		}
 
+		// Start with a small map rather than pre-sizing to len(original) so
+		// rejected candidate keys do not trigger quadratic speculative allocations.
 		keyIsUnique := true
-		candidateIdx := make(map[string]int, len(original))
+		candidateIdx := make(map[string]int)
 		for idx, item := range original {
+			if err := d.budget.chargeWork(1); err != nil {
+				return nil, err
+			}
 			itemObj, ok := item.(*Object)
 			if !ok || itemObj == nil {
 				return newDenseSparseArray(updated), nil
@@ -854,6 +881,9 @@ func (d *Diff) rearrangeArray(original, updated []any) (*sparseArray, error) {
 	var changedItems []any
 
 	for _, item := range updated {
+		if err := d.budget.chargeWork(1); err != nil {
+			return nil, err
+		}
 		itemObj, ok := item.(*Object)
 		if !ok || itemObj == nil {
 			return newDenseSparseArray(updated), nil
@@ -868,7 +898,6 @@ func (d *Diff) rearrangeArray(original, updated []any) (*sparseArray, error) {
 
 		var keyStr string
 		if val == nil {
-			// In PHP, isset($uniqueIdx[null]) checks key "" (empty string).
 			keyStr = "k:"
 		} else {
 			var valid bool
@@ -883,7 +912,6 @@ func (d *Diff) rearrangeArray(original, updated []any) (*sparseArray, error) {
 		}
 
 		if idx, found := uniqueIdx[keyStr]; found {
-			// Abandon rearrangement if key is not unique in new array.
 			if _, taken := newRearranged[idx]; taken {
 				return newDenseSparseArray(updated), nil
 			}

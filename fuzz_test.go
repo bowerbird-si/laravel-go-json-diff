@@ -1,6 +1,7 @@
 package jsondiff_test
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/bowerbird-si/laravel-go-json-diff"
@@ -31,14 +32,21 @@ func FuzzParseJSON(f *testing.F) {
 		if err != nil {
 			return
 		}
-		encoded, err := jsondiff.MarshalJSON(val)
+		encoded, err := jsondiff.MarshalJSONWithLimits(val, limits)
 		if err != nil {
-			t.Fatalf("MarshalJSON failed after successful ParseJSON: %v", err)
+			if errors.Is(err, jsondiff.ErrDocumentTooLarge) || errors.Is(err, jsondiff.ErrMaxNodesExceeded) {
+				return
+			}
+			t.Fatalf("MarshalJSONWithLimits failed after successful ParseJSON: %v", err)
+		}
+		if len(encoded) > limits.MaxDocumentBytes {
+			t.Fatalf("serialized output %d exceeds MaxDocumentBytes %d", len(encoded), limits.MaxDocumentBytes)
 		}
 		if _, err := jsondiff.ParseJSON(encoded, jsondiff.WithParseLimits(limits)); err != nil {
-			// Re-encoding may exceed strict byte limits only if original was near limit;
-			// allow ErrDocumentTooLarge / ErrMaxNodesExceeded.
-			return
+			if errors.Is(err, jsondiff.ErrDocumentTooLarge) || errors.Is(err, jsondiff.ErrMaxNodesExceeded) {
+				return
+			}
+			t.Fatalf("re-ParseJSON failed on MarshalJSON output: %v (json=%q)", err, string(encoded))
 		}
 	})
 }
@@ -52,6 +60,8 @@ func FuzzSplitPath(f *testing.F) {
 	f.Add("#/c%25d/%7Bname%7D/a+b")
 	f.Add("no-leading-slash")
 	f.Add("#invalid")
+	f.Add("/bad~2escape")
+	f.Add("#/bad%2escape")
 
 	limits := fuzzLimits()
 	f.Fuzz(func(t *testing.T, path string) {
@@ -61,9 +71,12 @@ func FuzzSplitPath(f *testing.F) {
 		}
 		isURI := len(path) > 0 && path[0] == '#'
 		rebuilt := jsondiff.BuildPath(segs, isURI)
+		if len(rebuilt) > limits.MaxPathLength {
+			return
+		}
 		segs2, err := jsondiff.SplitPath(rebuilt, jsondiff.WithPointerLimits(limits))
 		if err != nil {
-			return
+			t.Fatalf("rebuilt pointer %q failed SplitPath: %v", rebuilt, err)
 		}
 		if len(segs) != len(segs2) {
 			t.Fatalf("round-trip segment count mismatch: %q -> %v -> %q -> %v", path, segs, rebuilt, segs2)
@@ -89,7 +102,20 @@ func FuzzPatchApply(f *testing.F) {
 		if err != nil {
 			return
 		}
-		_, _ = patch.ApplyJSON(docJSON)
+		if patch.Len() > limits.MaxPatchOps {
+			t.Fatalf("imported patch len %d exceeds MaxPatchOps %d", patch.Len(), limits.MaxPatchOps)
+		}
+		if out, err := patch.ApplyJSON(docJSON); err == nil && len(out) > limits.MaxDocumentBytes {
+			t.Fatalf("ApplyJSON output %d exceeds MaxDocumentBytes %d", len(out), limits.MaxDocumentBytes)
+		}
+		if doc, err := jsondiff.ParseJSON(docJSON, jsondiff.WithParseLimits(limits)); err == nil {
+			before, _ := jsondiff.MarshalJSONWithLimits(doc, limits)
+			_, _ = patch.ApplyContinueOnError(doc)
+			after, _ := jsondiff.MarshalJSONWithLimits(doc, limits)
+			if string(before) != string(after) {
+				t.Fatalf("caller doc mutated by ApplyContinueOnError")
+			}
+		}
 	})
 }
 
@@ -101,7 +127,10 @@ func FuzzMergePatchApply(f *testing.F) {
 
 	limits := fuzzLimits()
 	f.Fuzz(func(t *testing.T, docJSON, patchJSON []byte) {
-		_, _ = jsondiff.ApplyMergePatchJSON(docJSON, patchJSON, jsondiff.WithLimits(limits))
+		out, err := jsondiff.ApplyMergePatchJSON(docJSON, patchJSON, jsondiff.WithLimits(limits))
+		if err == nil && len(out) > limits.MaxDocumentBytes {
+			t.Fatalf("ApplyMergePatchJSON output %d exceeds MaxDocumentBytes %d", len(out), limits.MaxDocumentBytes)
+		}
 	})
 }
 
@@ -122,7 +151,40 @@ func FuzzDiffJSON(f *testing.F) {
 		_ = diff.DiffCnt()
 		_ = diff.Rearranged()
 		if p := diff.Patch(); p != nil {
+			if p.Len() > limits.MaxPatchOps {
+				t.Fatalf("generated patch len %d exceeds MaxPatchOps %d", p.Len(), limits.MaxPatchOps)
+			}
 			_, _ = p.MarshalJSON()
+		}
+	})
+}
+
+func FuzzValueReplace(f *testing.F) {
+	f.Add([]byte(`{"data":[{"a":"b"},{"a":"c"}]}`), `.*/data/.*`, "b", "B")
+	f.Add([]byte(`{"x":1,"y":1}`), `^/x$`, "1", "2")
+	f.Add([]byte(`{"a":"x"}`), `(invalid[regex`, "x", "y")
+
+	limits := fuzzLimits()
+	f.Fuzz(func(t *testing.T, docJSON []byte, pattern, search, replacement string) {
+		doc, err := jsondiff.ParseJSON(docJSON, jsondiff.WithParseLimits(limits))
+		if err != nil {
+			return
+		}
+		vr, err := jsondiff.NewValueReplacer(
+			search,
+			replacement,
+			jsondiff.WithReplaceLimits(limits),
+			jsondiff.WithPathFilterPattern(pattern),
+		)
+		if err != nil {
+			return
+		}
+		res, err := vr.Process(doc)
+		if err != nil {
+			return
+		}
+		if out, err := jsondiff.MarshalJSONWithLimits(res, limits); err == nil && len(out) > limits.MaxDocumentBytes {
+			t.Fatalf("ValueReplace output %d exceeds MaxDocumentBytes %d", len(out), limits.MaxDocumentBytes)
 		}
 	})
 }

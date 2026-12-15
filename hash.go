@@ -3,10 +3,14 @@ package jsondiff
 import (
 	"crypto/md5" //nolint:gosec // Matches swaggest/json-diff JsonHash non-cryptographic structural digest.
 	"strconv"
+	"strings"
 )
 
 // Hasher computes structural XOR hashes over JSON values for unordered
 // equality and array rearrangement.
+//
+// A constructed [*Hasher] holds immutable configuration and is safe for
+// concurrent [Hasher.XorHash] calls.
 //
 // The digest is non-cryptographic (using MD5 + bytewise XOR to match
 // Swaggest\JsonDiff\JsonHash::xorHash byte-for-byte) and must never be used
@@ -52,7 +56,10 @@ func (h *Hasher) XorHash(data any, path ...string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return h.xorHashNormalized(norm, basePath, b, 0)
+	// Fresh budget for hash buffer materialization so temporary hash buffers
+	// cannot exceed MaxDocumentBytes or MaxNodes.
+	hb := newBudget(h.limits)
+	return h.xorHashNormalized(norm, basePath, hb, 0)
 }
 
 func (h *Hasher) xorHashNormalized(data any, path string, b *budget, depth int) ([]byte, error) {
@@ -62,10 +69,16 @@ func (h *Hasher) xorHashNormalized(data any, path string, b *budget, depth int) 
 	if len(path) > h.limits.MaxPathLength {
 		return nil, ErrPathTooLong
 	}
+	if err := b.chargeWork(1); err != nil {
+		return nil, err
+	}
 
 	switch node := data.(type) {
 	case *Object:
 		if node == nil {
+			if err := b.chargeBytes(len(path)); err != nil {
+				return nil, err
+			}
 			return phpXorPad(nil, []byte(path)), nil
 		}
 		uriFragment := (h.flags & JSONURIFragmentID) != 0
@@ -80,7 +93,11 @@ func (h *Hasher) xorHashNormalized(data any, path string, b *budget, depth int) 
 				return nil, err
 			}
 			keyMD5 := md5.Sum([]byte(e.Key)) //nolint:gosec // PHP parity digest.
-			propHash := make([]byte, 0, len(propPath)+len(keyMD5)+len(childHash))
+			propLen := len(propPath) + len(keyMD5) + len(childHash)
+			if err := b.chargeBytes(propLen); err != nil {
+				return nil, err
+			}
+			propHash := make([]byte, 0, propLen)
 			propHash = append(propHash, propPath...)
 			propHash = append(propHash, keyMD5[:]...)
 			propHash = append(propHash, childHash...)
@@ -90,6 +107,9 @@ func (h *Hasher) xorHashNormalized(data any, path string, b *budget, depth int) 
 
 	case []any:
 		if node == nil {
+			if err := b.chargeBytes(len(path)); err != nil {
+				return nil, err
+			}
 			return phpXorPad(nil, []byte(path)), nil
 		}
 		var xorHash []byte
@@ -104,12 +124,20 @@ func (h *Hasher) xorHashNormalized(data any, path string, b *budget, depth int) 
 				return nil, err
 			}
 			if rearrange {
-				itemHash := make([]byte, 0, len(path)+len(childHash))
+				itemLen := len(path) + len(childHash)
+				if err := b.chargeBytes(itemLen); err != nil {
+					return nil, err
+				}
+				itemHash := make([]byte, 0, itemLen)
 				itemHash = append(itemHash, path...)
 				itemHash = append(itemHash, childHash...)
 				xorHash = phpXorPad(xorHash, itemHash)
 			} else {
-				raw := make([]byte, 0, len(itemPath)+len(childHash))
+				rawLen := len(itemPath) + len(childHash)
+				if err := b.chargeBytes(rawLen); err != nil {
+					return nil, err
+				}
+				raw := make([]byte, 0, rawLen)
 				raw = append(raw, itemPath...)
 				raw = append(raw, childHash...)
 				sum := md5.Sum(raw) //nolint:gosec // PHP parity digest.
@@ -119,7 +147,11 @@ func (h *Hasher) xorHashNormalized(data any, path string, b *budget, depth int) 
 		return xorHash, nil
 
 	default:
-		s := path + phpScalarString(data)
+		scalarStr := phpScalarString(data)
+		if err := b.chargeBytes(len(path) + len(scalarStr)); err != nil {
+			return nil, err
+		}
+		s := path + scalarStr
 		return phpXorPad(nil, []byte(s)), nil
 	}
 }
@@ -147,7 +179,8 @@ func phpXorPad(xorHash, s []byte) []byte {
 	return out
 }
 
-// phpScalarString matches PHP's (string)$scalar conversion for JSON primitives.
+// phpScalarString matches PHP's (string)$scalar conversion for JSON primitives,
+// including PHP's uppercase exponent float formatting (e.g. 1.0E+20, 1.0E-5).
 func phpScalarString(v any) string {
 	switch x := v.(type) {
 	case nil:
@@ -162,8 +195,28 @@ func phpScalarString(v any) string {
 	case int64:
 		return strconv.FormatInt(x, 10)
 	case float64:
-		return strconv.FormatFloat(x, 'g', 14, 64)
+		return phpFormatFloat(x)
 	default:
 		return ""
 	}
+}
+
+// phpFormatFloat formats float64 matching PHP's default precision=14 string
+// cast: uppercase 'E', ".0" before 'E' when the mantissa has no decimal point,
+// and unpadded single-digit exponents (e.g., "1.0E-5" instead of "1E-05").
+func phpFormatFloat(x float64) string {
+	s := strconv.FormatFloat(x, 'G', 14, 64)
+	eIdx := strings.IndexByte(s, 'E')
+	if eIdx == -1 {
+		return s
+	}
+	mantissa := s[:eIdx]
+	exp := s[eIdx+1:] // e.g. "+14", "-05"
+	if !strings.ContainsRune(mantissa, '.') {
+		mantissa += ".0"
+	}
+	if len(exp) == 3 && (exp[0] == '+' || exp[0] == '-') && exp[1] == '0' {
+		exp = exp[:1] + exp[2:]
+	}
+	return mantissa + "E" + exp
 }

@@ -35,21 +35,21 @@ const (
 // JSON documents, JSON Patches, JSON Merge Patches, JSON Pointers, and regex
 // path filters. Every field must be strictly positive.
 type Limits struct {
-	// MaxDocumentBytes bounds raw JSON input length and cumulative copied value
-	// byte estimates during patch application.
+	// MaxDocumentBytes bounds raw JSON input length, cumulative copied value
+	// byte estimates, path/hash buffers, and serialized output bytes.
 	MaxDocumentBytes int
 
 	// MaxDepth bounds container nesting depth in JSON decoding, diff traversal,
-	// pointer traversal, patch application, merge patch, hashing, and value
-	// replacement.
+	// pointer traversal, patch application, merge patch, hashing, value
+	// replacement, and JSON serialization.
 	MaxDepth int
 
 	// MaxPatchOps bounds the number of operations allowed in a single JSON Patch
-	// during import, diff generation, or application.
+	// during import, manual builder append, diff generation, or application.
 	MaxPatchOps int
 
-	// MaxNodes bounds total JSON nodes parsed, cloned, or materialized in a
-	// single operation (preventing copy-bomb amplification).
+	// MaxNodes bounds total JSON nodes parsed, cloned, retained, or materialized
+	// in a single operation (preventing copy-bomb and merge/replace amplification).
 	MaxNodes int
 
 	// MaxPathLength bounds the byte length of any JSON Pointer or skip path.
@@ -95,17 +95,26 @@ func (l Limits) Validate() error {
 	return nil
 }
 
-// budget tracks cumulative node and byte consumption across a single operation
-// to defend against exponential expansion attacks (such as repeated RFC 6902
-// "copy" operations).
+// budget tracks cumulative node, byte, and work-step consumption across a
+// single operation to defend against exponential expansion and quadratic CPU
+// attacks (such as repeated RFC 6902 "copy" or array-shift operations).
 type budget struct {
-	limits Limits
-	nodes  int
-	bytes  int
+	limits       Limits
+	nodes        int
+	bytes        int
+	workSteps    int
+	maxWorkSteps int
 }
 
 func newBudget(l Limits) *budget {
-	return &budget{limits: l}
+	maxWork := math.MaxInt
+	if l.MaxNodes <= math.MaxInt/16 {
+		maxWork = l.MaxNodes * 16
+	}
+	return &budget{
+		limits:       l,
+		maxWorkSteps: maxWork,
+	}
 }
 
 func (b *budget) checkDepth(depth int) error {
@@ -115,22 +124,33 @@ func (b *budget) checkDepth(depth int) error {
 	return nil
 }
 
-func (b *budget) chargeNode(estimatedBytes int) error {
-	b.nodes++
-	if b.nodes > b.limits.MaxNodes {
+func (b *budget) remainingNodes() int {
+	rem := b.limits.MaxNodes - b.nodes
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (b *budget) preflightChildren(count int) error {
+	if count < 0 {
 		return ErrMaxNodesExceeded
 	}
-	if estimatedBytes < 0 {
-		estimatedBytes = 0
-	}
-	if b.bytes > math.MaxInt-estimatedBytes {
-		return ErrDocumentTooLarge
-	}
-	b.bytes += estimatedBytes
-	if b.bytes > b.limits.MaxDocumentBytes {
-		return ErrDocumentTooLarge
+	if count > b.remainingNodes() {
+		return ErrMaxNodesExceeded
 	}
 	return nil
+}
+
+func (b *budget) chargeNode(estimatedBytes int) error {
+	if b.nodes >= b.limits.MaxNodes {
+		return ErrMaxNodesExceeded
+	}
+	b.nodes++
+	if err := b.chargeWork(1); err != nil {
+		return err
+	}
+	return b.chargeBytes(estimatedBytes)
 }
 
 func (b *budget) chargeBytes(n int) error {
@@ -144,6 +164,17 @@ func (b *budget) chargeBytes(n int) error {
 	if b.bytes > b.limits.MaxDocumentBytes {
 		return ErrDocumentTooLarge
 	}
+	return nil
+}
+
+func (b *budget) chargeWork(steps int) error {
+	if steps <= 0 {
+		return nil
+	}
+	if b.workSteps > b.maxWorkSteps-steps {
+		return ErrWorkLimitExceeded
+	}
+	b.workSteps += steps
 	return nil
 }
 

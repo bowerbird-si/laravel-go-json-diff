@@ -19,6 +19,28 @@ func (f *applyPatchRequest) Rules() validation.Rules {
 	)
 }
 
+func isAllowedProfileField(pointer string) bool {
+	segs, err := jsondiff.SplitPath(pointer)
+	if err != nil {
+		return false
+	}
+	return len(segs) >= 2 && segs[0] == "profile"
+}
+
+func authorizeProfilePatch(patch *jsondiff.Patch) bool {
+	for _, op := range patch.Operations() {
+		if !isAllowedProfileField(op.Path) {
+			return false
+		}
+		if op.Op == jsondiff.OpCopy || op.Op == jsondiff.OpMove {
+			if !isAllowedProfileField(op.From) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 routes := laravel.Routes{
 	API: func(r *routing.Router, _ *config.Config) {
 		r.Post("/profile/patch", func(r *web.Request) *web.Response {
@@ -31,10 +53,8 @@ routes := laravel.Routes{
 			if err != nil {
 				return web.JSON(map[string]string{"error": "invalid patch"}).WithStatus(http.StatusUnprocessableEntity)
 			}
-			for _, op := range patch.Operations() {
-				if !strings.HasPrefix(op.Path, "/profile/") {
-					return web.JSON(map[string]string{"error": "path not allowed"}).WithStatus(http.StatusForbidden)
-				}
+			if !authorizeProfilePatch(patch) {
+				return web.JSON(map[string]string{"error": "path not allowed"}).WithStatus(http.StatusForbidden)
 			}
 
 			updated, err := patch.ApplyJSON(currentDoc)
@@ -50,7 +70,7 @@ routes := laravel.Routes{
 }
 ```
 
-**How it works and pitfalls:** `PatchRule().MaxOps(50)` validates RFC 6902 structure, RFC 6901 pointer syntax, and resource limits with a sanitized HTTP 422 message. Checking `op.Path` against an explicit prefix allowlist prevents callers from modifying privileged fields such as `/role`. Because `ApplyJSON` operates on a bounded deep copy, failed `test` assertions never partially mutate `currentDoc`.
+**How it works and pitfalls:** `PatchRule().MaxOps(50)` validates RFC 6902 structure, duplicate operation keys, RFC 6901 pointer syntax, and resource limits with a sanitized HTTP 422 message. Authorizing decoded pointer segments for BOTH `op.Path` and `op.From` prevents callers from writing protected fields (`/role`), exfiltrating protected fields via `copy` (`from: "/role"` or `from: ""`), or deleting protected fields via `move` (`from: "/role"`). Because `ApplyJSON` operates on a bounded deep copy, failed `test` assertions never partially mutate `currentDoc`.
 
 ## Recipe 2: Structured audit log diff between document revisions
 

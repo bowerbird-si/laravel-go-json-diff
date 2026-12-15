@@ -85,15 +85,8 @@ func (r PatchValidationRule) Validate(ctx context.Context, field validation.Fiel
 	}
 
 	// Verify every operation's JSON Pointer syntax ("path" and "from") fail-closed.
-	for _, op := range patch.Operations() {
-		if _, err := jsondiff.SplitPath(op.Path, jsondiff.WithPointerLimits(limits)); err != nil {
-			return field.Fail(msg)
-		}
-		if op.Op == jsondiff.OpMove || op.Op == jsondiff.OpCopy {
-			if _, err := jsondiff.SplitPath(op.From, jsondiff.WithPointerLimits(limits)); err != nil {
-				return field.Fail(msg)
-			}
-		}
+	if err := patch.Validate(); err != nil {
+		return field.Fail(msg)
 	}
 	return nil
 }

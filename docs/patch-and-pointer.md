@@ -36,8 +36,10 @@ Encode a patch back to JSON with `patch.MarshalJSON()` or export ordered operati
 ### Applying patches
 
 - `patch.Apply(doc)` operates on a bounded deep copy and stops on the first error, leaving `doc` untouched on both success and failure.
-- `patch.ApplyJSON(rawJSON)` decodes under `Limits`, applies atomically, and marshals the patched JSON bytes.
-- `patch.ApplyContinueOnError(doc)` collects operation failures in `[]error` and continues to subsequent operations. Resource-limit errors (`ErrMaxNodesExceeded`, `ErrDocumentTooLarge`, `ErrMaxDepthExceeded`, `ErrMaxPatchOpsExceeded`, `ErrPathTooLong`) still abort immediately to protect the process.
+- `patch.ApplyJSON(rawJSON)` decodes under `Limits`, applies atomically, and marshals the patched JSON bytes bounded by `Limits.MaxDocumentBytes`.
+- `patch.ApplyContinueOnError(doc)` collects operation failures in `[]error` and continues to subsequent operations. Each individual operation is transactional: if a `move` fails at its destination `path`, the source `from` value is restored in the working document so later operations do not observe a half-applied deletion. Resource-limit errors (`ErrMaxNodesExceeded`, `ErrDocumentTooLarge`, `ErrMaxDepthExceeded`, `ErrMaxPatchOpsExceeded`, `ErrWorkLimitExceeded`, `ErrPathTooLong`) still abort immediately to protect the process.
+- `patch.Op(op)` enforces `Limits.MaxPatchOps` before appending; inspect `patch.Err()` if you construct patches programmatically, or call `patch.Validate()` to pre-validate all JSON Pointers before applying.
+- RFC 6902 `test` uses type-aware JSON equality (`{}` never equals `[]`) with exact mathematical number comparison (`1` equals `1.0`).
 
 Enable `jsondiff.PatchStrictMode` via `jsondiff.WithPatchFlags(jsondiff.PatchStrictMode)` or `patch.SetFlags(jsondiff.PatchStrictMode)` to reject adding non-numeric object keys to an empty JSON array `[]`.
 
@@ -55,7 +57,7 @@ Match broad categories with `errors.Is` and inspect operation details with `erro
 
 ## RFC 7396 JSON Merge Patch
 
-Apply a merge patch with `jsondiff.ApplyMergePatch` or `jsondiff.ApplyMergePatchJSON`, and generate a merge patch between two documents with `jsondiff.MergePatch` or `Diff.MergePatch()`:
+Apply a merge patch with `jsondiff.ApplyMergePatch` or `jsondiff.ApplyMergePatchJSON`, and generate a strict RFC 7396 merge patch between two documents with `jsondiff.MergePatch`:
 
 ```go
 updated, err := jsondiff.ApplyMergePatchJSON(
@@ -65,15 +67,17 @@ updated, err := jsondiff.ApplyMergePatchJSON(
 // updated: {"title":"Published","author":{"given":"Alex"}}
 ```
 
-Null values in a merge patch object delete keys; non-object patch values replace the target document.
+Null values in a merge patch object delete keys; non-object patch values replace the target document. Because RFC 7396 uses `null` exclusively to mean "delete key", an explicit `null` property value in the updated document cannot be round-tripped by any JSON Merge Patch; use RFC 6902 (`Patch`) when explicit `null` members or element-level array edits are required.
+
+`Diff.MergePatch()` follows PHP `JsonDiff::getMergePatch()` conventions (including sparse rearranged array outputs), whereas standalone `jsondiff.MergePatch(original, updated)` emits strict RFC 7396 patches (whole-array replacements, preserved numeric object keys, and direct target values for unchanged non-objects).
 
 ## RFC 6901 JSON Pointer
 
 The root package exposes every `Swaggest\JsonDiff\JsonPointer` helper:
 
-- `EscapeSegment(key, uriFragment)` escapes `~` as `~0` and `/` as `~1` (and applies URI fragment encoding when `uriFragment` is `true`).
+- `EscapeSegment(key, uriFragment)` escapes `~` as `~0` and `/` as `~1` (and applies PHP `urlencode` URI fragment encoding when `uriFragment` is `true`).
 - `BuildPath(segments, uriFragment)` joins escaped segments with `/` (or leading `#/`).
-- `SplitPath(pointer, opts...)` decodes both JSON String Representation (`/a~1b/0`) and URI Fragment Representation (`#/a%20b/c%25d`).
+- `SplitPath(pointer, opts...)` decodes both JSON String Representation (`/a~1b/0`) and URI Fragment Representation (`#/a%20b/c%25d`), strictly rejecting invalid UTF-8, invalid tilde escapes (anything other than `~0` or `~1`), and malformed `%XX` escapes in URI fragments. In URI fragment mode, segment splitting occurs on `/` and `+` decodes to space (`' '`) to match `swaggest/json-diff`.
 - `PointerGet(doc, segments, opts...)` and `PointerGetByPath(doc, pointer, opts...)` resolve a target value or return `ErrKeyNotFound`.
 - `PointerAdd(doc, segments, value, flags, opts...)` adds or inserts a value without mutating `doc`. Combine `PointerRecursiveKeyCreation`, `PointerStrictMode`, `PointerSkipIfIsset`, and `PointerTolerateAssociativeArrays`.
 - `PointerRemove(doc, segments, flags, opts...)` removes a value without mutating `doc`, returning `(updatedDoc, removedValue, err)`.

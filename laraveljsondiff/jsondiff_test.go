@@ -202,6 +202,26 @@ func TestPatchAndPointerValidationRules(t *testing.T) {
 		"pointer": "no-slash",
 	})
 	badPtr.AssertStatus(http.StatusUnprocessableEntity)
+
+	// Malformed tilde escape in pointer and patch must fail with 422.
+	badTilde := client.PostJSON("/api/validate", map[string]any{
+		"patch":   `[{"op":"remove","path":"/a~2b"}]`,
+		"pointer": "/ok",
+	})
+	badTilde.AssertStatus(http.StatusUnprocessableEntity)
+
+	badTildePtr := client.PostJSON("/api/validate", map[string]any{
+		"patch":   `[{"op":"remove","path":"/ok"}]`,
+		"pointer": "/a~",
+	})
+	badTildePtr.AssertStatus(http.StatusUnprocessableEntity)
+
+	// Duplicate member keys in patch operation JSON must fail with 422.
+	dupKey := client.PostJSON("/api/validate", map[string]any{
+		"patch":   `[{"op":"add","op":"remove","path":"/title","value":"x"}]`,
+		"pointer": "/title",
+	})
+	dupKey.AssertStatus(http.StatusUnprocessableEntity)
 }
 
 func TestPointerRuleURIFragmentOptionAndRawMessagePatch(t *testing.T) {

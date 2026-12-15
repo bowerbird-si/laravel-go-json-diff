@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // PointerFlag controls behavior of [PointerAdd] and [PointerRemove].
@@ -26,8 +27,9 @@ const (
 	// PHP equivalent: JsonPointer::SKIP_IF_ISSET.
 	PointerSkipIfIsset PointerFlag = 4
 
-	// PointerTolerateAssociativeArrays mirrors PHP's TOLERATE_ASSOCIATIVE_ARRAYS
-	// flag for associative array compatibility.
+	// PointerTolerateAssociativeArrays allows adding a non-numeric key to a
+	// non-empty JSON array by converting the array into an ordered [*Object]
+	// keyed by existing integer indices.
 	// PHP equivalent: JsonPointer::TOLERATE_ASSOCIATIVE_ARRAYS.
 	PointerTolerateAssociativeArrays PointerFlag = 8
 )
@@ -57,6 +59,23 @@ func resolvePointerConfig(opts []PointerOption) (pointerConfig, error) {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+func validateSegmentsLimits(segments []string, limits Limits) error {
+	if len(segments) > limits.MaxDepth {
+		return ErrMaxDepthExceeded
+	}
+	totalLen := 0
+	for _, seg := range segments {
+		if !utf8.ValidString(seg) {
+			return fmt.Errorf("%w: invalid UTF-8 in pointer segment", ErrInvalidPointer)
+		}
+		if len(seg) > limits.MaxPathLength || totalLen > limits.MaxPathLength-len(seg)-1 {
+			return ErrPathTooLong
+		}
+		totalLen += len(seg) + 1
+	}
+	return nil
 }
 
 // EscapeSegment escapes a single JSON Pointer reference token per RFC 6901.
@@ -92,7 +111,12 @@ func BuildPath(segments []string, uriFragment bool) string {
 }
 
 // SplitPath parses a JSON Pointer string (JSON String Representation or URI
-// Fragment Identifier Representation) into unescaped reference tokens.
+// Fragment Identifier Representation) into unescaped reference tokens,
+// strictly validating UTF-8, RFC 6901 tilde escapes (~0 and ~1 only), and
+// well-formed %XX percent-encoding in URI fragment pointers.
+//
+// In URI fragment form ("#/..."), segment splitting occurs on '/' and '+'
+// decodes to space (' ') to match Swaggest\JsonDiff\JsonPointer::splitPath.
 // PHP equivalent: JsonPointer::splitPath.
 func SplitPath(path string, opts ...PointerOption) ([]string, error) {
 	cfg, err := resolvePointerConfig(opts)
@@ -106,6 +130,9 @@ func splitPathWithLimits(path string, limits Limits) ([]string, error) {
 	if len(path) > limits.MaxPathLength {
 		return nil, ErrPathTooLong
 	}
+	if !utf8.ValidString(path) {
+		return nil, fmt.Errorf("%w: invalid UTF-8 in pointer", ErrInvalidPointer)
+	}
 	parts := strings.Split(path, "/")
 	first := parts[0]
 	rest := parts[1:]
@@ -117,7 +144,7 @@ func splitPathWithLimits(path string, limits Limits) ([]string, error) {
 	case "":
 		isURI = false
 	default:
-		return nil, fmt.Errorf("%w: Path must start with \"/\": %s", ErrInvalidPointer, path)
+		return nil, fmt.Errorf("%w: Path must start with \"/\"", ErrInvalidPointer)
 	}
 
 	if len(rest) > limits.MaxDepth {
@@ -127,13 +154,48 @@ func splitPathWithLimits(path string, limits Limits) ([]string, error) {
 	out := make([]string, len(rest))
 	for i, seg := range rest {
 		if isURI {
-			seg = phpURLDecode(seg)
+			decoded, err := strictPHPURLDecode(seg)
+			if err != nil {
+				return nil, err
+			}
+			seg = decoded
 		}
-		seg = strings.ReplaceAll(seg, "~1", "/")
-		seg = strings.ReplaceAll(seg, "~0", "~")
-		out[i] = seg
+		unescaped, err := unescapeRFC6901Segment(seg)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = unescaped
 	}
 	return out, nil
+}
+
+// unescapeRFC6901Segment strictly validates and unescapes RFC 6901 ~0 and ~1
+// sequences, rejecting trailing '~' or '~' followed by any other byte.
+func unescapeRFC6901Segment(seg string) (string, error) {
+	if !strings.ContainsRune(seg, '~') {
+		return seg, nil
+	}
+	var b strings.Builder
+	b.Grow(len(seg))
+	for i := 0; i < len(seg); i++ {
+		if seg[i] != '~' {
+			b.WriteByte(seg[i])
+			continue
+		}
+		if i+1 >= len(seg) {
+			return "", fmt.Errorf("%w: invalid tilde escape in pointer", ErrInvalidPointer)
+		}
+		switch seg[i+1] {
+		case '0':
+			b.WriteByte('~')
+		case '1':
+			b.WriteByte('/')
+		default:
+			return "", fmt.Errorf("%w: invalid tilde escape in pointer", ErrInvalidPointer)
+		}
+		i++
+	}
+	return b.String(), nil
 }
 
 // PointerGet retrieves the value at segments from doc.
@@ -141,6 +203,9 @@ func splitPathWithLimits(path string, limits Limits) ([]string, error) {
 func PointerGet(doc any, segments []string, opts ...PointerOption) (any, error) {
 	cfg, err := resolvePointerConfig(opts)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSegmentsLimits(segments, cfg.limits); err != nil {
 		return nil, err
 	}
 	b := newBudget(cfg.limits)
@@ -180,21 +245,21 @@ func pointerGetNormalized(doc any, segments []string, limits Limits) (any, error
 		switch node := cur.(type) {
 		case *Object:
 			if node == nil {
-				return nil, fmt.Errorf("%w: %s", ErrKeyNotFound, key)
+				return nil, ErrKeyNotFound
 			}
 			val, ok := node.Get(key)
 			if !ok {
-				return nil, fmt.Errorf("%w: %s", ErrKeyNotFound, key)
+				return nil, ErrKeyNotFound
 			}
 			cur = val
 		case []any:
 			idx, ok := parseArrayIndexStrict(key)
 			if !ok || idx < 0 || idx >= len(node) {
-				return nil, fmt.Errorf("%w: %s", ErrKeyNotFound, key)
+				return nil, ErrKeyNotFound
 			}
 			cur = node[idx]
 		default:
-			return nil, fmt.Errorf("%w: %s", ErrKeyNotFound, key)
+			return nil, ErrKeyNotFound
 		}
 	}
 	return cur, nil
@@ -208,15 +273,16 @@ func PointerAdd(doc any, segments []string, value any, flags PointerFlag, opts .
 	if err != nil {
 		return nil, err
 	}
-	if len(segments) > cfg.limits.MaxDepth {
-		return nil, ErrMaxDepthExceeded
+	if err := validateSegmentsLimits(segments, cfg.limits); err != nil {
+		return nil, err
 	}
 	b := newBudget(cfg.limits)
 	normDoc, err := normalizeValue(doc, b, 0)
 	if err != nil {
 		return nil, err
 	}
-	normVal, err := normalizeValue(value, b, 0)
+	// Normalize value at destination depth so len(segments) + subtreeHeight(value) <= MaxDepth.
+	normVal, err := normalizeValue(value, b, len(segments))
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +294,8 @@ func PointerAdd(doc any, segments []string, value any, flags PointerFlag, opts .
 }
 
 // pointerAddInPlace mutates an already-normalized, owned document tree in place
-// while respecting budget b.
+// while respecting budget b. Callers must ensure the inserted value fits within
+// limits.MaxDepth at len(segments).
 func pointerAddInPlace(holder any, segments []string, value any, flags PointerFlag, b *budget, depth int) (any, error) {
 	if err := b.checkDepth(depth); err != nil {
 		return nil, err
@@ -247,12 +314,11 @@ func pointerAddInPlace(holder any, segments []string, value any, flags PointerFl
 	switch node := holder.(type) {
 	case *Object:
 		if node == nil {
-			// Treat typed nil *Object like nil.
 			return pointerAddIntoNil(key, rest, value, flags, b, depth)
 		}
 		cur, exists := node.Get(key)
 		if !recursive && len(rest) > 0 && (!exists || cur == nil) {
-			return nil, fmt.Errorf("%w: %s", ErrNonExistentPath, key)
+			return nil, ErrNonExistentPath
 		}
 		updated, err := pointerAddInPlace(cur, rest, value, flags, b, depth+1)
 		if err != nil {
@@ -276,12 +342,12 @@ func pointerAddInPlace(holder any, segments []string, value any, flags PointerFl
 		// empty array [] converts to object {} for non-int keys unless STRICT_MODE
 		// or key == "-".
 		if len(node) == 0 && (flags&PointerStrictMode) == 0 && !isInt && key != "-" {
+			if !recursive && len(rest) > 0 {
+				return nil, ErrNonExistentPath
+			}
 			obj := NewObject()
 			if err := b.chargeNode(16 + len(key)); err != nil {
 				return nil, err
-			}
-			if !recursive && len(rest) > 0 {
-				return nil, fmt.Errorf("%w: %s", ErrNonExistentPath, key)
 			}
 			updated, err := pointerAddInPlace(nil, rest, value, flags, b, depth+1)
 			if err != nil {
@@ -294,7 +360,7 @@ func pointerAddInPlace(holder any, segments []string, value any, flags PointerFl
 		if key == "-" {
 			if len(rest) > 0 {
 				if !recursive {
-					return nil, fmt.Errorf("%w: %s", ErrNonExistentPath, rest[0])
+					return nil, ErrNonExistentPath
 				}
 				child, err := pointerAddInPlace(nil, rest, value, flags, b, depth+1)
 				if err != nil {
@@ -313,10 +379,14 @@ func pointerAddInPlace(holder any, segments []string, value any, flags PointerFl
 
 		if !isInt {
 			if (flags & PointerTolerateAssociativeArrays) == 0 {
-				return nil, fmt.Errorf("%w: %s", ErrInvalidArrayIndex, key)
+				return nil, ErrInvalidArrayIndex
 			}
-			// Convert slice to *Object preserving existing integer keys when
-			// tolerating associative arrays.
+			if !recursive && len(rest) > 0 {
+				return nil, ErrNonExistentPath
+			}
+			if err := b.chargeWork(len(node)); err != nil {
+				return nil, err
+			}
 			obj := sliceToObject(node)
 			if err := b.chargeNode(16 + len(key)); err != nil {
 				return nil, err
@@ -330,7 +400,7 @@ func pointerAddInPlace(holder any, segments []string, value any, flags PointerFl
 		}
 
 		if intKey < 0 {
-			return nil, fmt.Errorf("%w: %s", ErrNegativeIndex, key)
+			return nil, ErrNegativeIndex
 		}
 
 		// Final segment on an existing index inserts (shifts elements right per RFC 6902).
@@ -339,6 +409,9 @@ func pointerAddInPlace(holder any, segments []string, value any, flags PointerFl
 				return node, nil
 			}
 			if err := b.chargeNode(8); err != nil {
+				return nil, err
+			}
+			if err := b.chargeWork(len(node)); err != nil {
 				return nil, err
 			}
 			out := make([]any, len(node)+1)
@@ -350,11 +423,14 @@ func pointerAddInPlace(holder any, segments []string, value any, flags PointerFl
 
 		if intKey > len(node) {
 			if !recursive {
-				return nil, fmt.Errorf("%w: %d > %d", ErrIndexOutOfBounds, intKey, len(node))
+				return nil, ErrIndexOutOfBounds
 			}
 			// Security: instead of allocating a giant slice of length intKey+1,
 			// represent a sparse numeric array as an *Object matching PHP's
-			// json_encode output for sparse arrays in O(len(node)) memory!
+			// json_encode output for sparse arrays in O(len(node)) memory.
+			if err := b.chargeWork(len(node)); err != nil {
+				return nil, err
+			}
 			obj := sliceToObject(node)
 			if err := b.chargeNode(16 + len(key)); err != nil {
 				return nil, err
@@ -369,7 +445,7 @@ func pointerAddInPlace(holder any, segments []string, value any, flags PointerFl
 
 		if intKey == len(node) {
 			if len(rest) > 0 && !recursive {
-				return nil, fmt.Errorf("%w: %s", ErrNonExistentPath, rest[0])
+				return nil, ErrNonExistentPath
 			}
 			updated, err := pointerAddInPlace(nil, rest, value, flags, b, depth+1)
 			if err != nil {
@@ -390,19 +466,18 @@ func pointerAddInPlace(holder any, segments []string, value any, flags PointerFl
 		return node, nil
 
 	default:
-		// Scalar holder cannot be traversed as an object or array.
-		return nil, fmt.Errorf("%w: cannot traverse scalar with key %q", ErrInvalidArrayIndex, key)
+		return nil, ErrInvalidArrayIndex
 	}
 }
 
 func pointerAddIntoNil(key string, rest []string, value any, flags PointerFlag, b *budget, depth int) (any, error) {
 	recursive := (flags & PointerRecursiveKeyCreation) != 0
 	if !recursive {
-		return nil, fmt.Errorf("%w: %s", ErrNonExistentPath, key)
+		return nil, ErrNonExistentPath
 	}
 	intKey, isInt := parsePHPIntKey(key)
 	// Match PHP JsonPointer.php:123:
-	// when $ref === null and ($intKey === false || $intKey !== 0), create stdClass!
+	// when $ref === null and ($intKey === false || $intKey !== 0), create stdClass.
 	if !isInt || intKey != 0 {
 		obj := NewObject()
 		if err := b.chargeNode(16 + len(key)); err != nil {
@@ -445,20 +520,20 @@ func PointerRemove(doc any, segments []string, flags PointerFlag, opts ...Pointe
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(segments) > cfg.limits.MaxDepth {
-		return nil, nil, ErrMaxDepthExceeded
+	if err := validateSegmentsLimits(segments, cfg.limits); err != nil {
+		return nil, nil, err
 	}
 	b := newBudget(cfg.limits)
 	normDoc, err := normalizeValue(doc, b, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	return pointerRemoveInPlace(normDoc, segments, flags, 0, cfg.limits)
+	return pointerRemoveInPlace(normDoc, segments, flags, 0, b)
 }
 
-func pointerRemoveInPlace(holder any, segments []string, flags PointerFlag, depth int, limits Limits) (any, any, error) {
-	if depth > limits.MaxDepth {
-		return nil, nil, ErrMaxDepthExceeded
+func pointerRemoveInPlace(holder any, segments []string, flags PointerFlag, depth int, b *budget) (any, any, error) {
+	if err := b.checkDepth(depth); err != nil {
+		return nil, nil, err
 	}
 	if len(segments) == 0 {
 		return holder, holder, nil
@@ -470,17 +545,20 @@ func pointerRemoveInPlace(holder any, segments []string, flags PointerFlag, dept
 	switch node := holder.(type) {
 	case *Object:
 		if node == nil {
-			return nil, nil, fmt.Errorf("%w: %s", ErrKeyNotFound, key)
+			return nil, nil, ErrKeyNotFound
 		}
 		val, ok := node.Get(key)
 		if !ok {
-			return nil, nil, fmt.Errorf("%w: %s", ErrKeyNotFound, key)
+			return nil, nil, ErrKeyNotFound
 		}
 		if len(rest) == 0 {
+			if err := b.chargeWork(len(node.entries)); err != nil {
+				return nil, nil, err
+			}
 			node.Delete(key)
 			return node, val, nil
 		}
-		updated, removed, err := pointerRemoveInPlace(val, rest, flags, depth+1, limits)
+		updated, removed, err := pointerRemoveInPlace(val, rest, flags, depth+1, b)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -490,16 +568,19 @@ func pointerRemoveInPlace(holder any, segments []string, flags PointerFlag, dept
 	case []any:
 		idx, ok := parseArrayIndexStrict(key)
 		if !ok || idx < 0 || idx >= len(node) {
-			return nil, nil, fmt.Errorf("%w: %s", ErrKeyNotFound, key)
+			return nil, nil, ErrKeyNotFound
 		}
 		if len(rest) == 0 {
+			if err := b.chargeWork(len(node)); err != nil {
+				return nil, nil, err
+			}
 			removed := node[idx]
 			out := make([]any, 0, len(node)-1)
 			out = append(out, node[:idx]...)
 			out = append(out, node[idx+1:]...)
 			return out, removed, nil
 		}
-		updated, removed, err := pointerRemoveInPlace(node[idx], rest, flags, depth+1, limits)
+		updated, removed, err := pointerRemoveInPlace(node[idx], rest, flags, depth+1, b)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -507,7 +588,61 @@ func pointerRemoveInPlace(holder any, segments []string, flags PointerFlag, dept
 		return node, removed, nil
 
 	default:
-		return nil, nil, fmt.Errorf("%w: %s", ErrKeyNotFound, key)
+		return nil, nil, ErrKeyNotFound
+	}
+}
+
+// pointerReplaceInPlace updates an existing object key or array index in place
+// without deleting first, avoiding partial-mutation windows on Replace.
+func pointerReplaceInPlace(holder any, segments []string, value any, depth int, b *budget) (any, error) {
+	if err := b.checkDepth(depth); err != nil {
+		return nil, err
+	}
+	if len(segments) == 0 {
+		return value, nil
+	}
+
+	key := segments[0]
+	rest := segments[1:]
+
+	switch node := holder.(type) {
+	case *Object:
+		if node == nil {
+			return nil, ErrKeyNotFound
+		}
+		cur, ok := node.Get(key)
+		if !ok {
+			return nil, ErrKeyNotFound
+		}
+		if len(rest) == 0 {
+			node.Set(key, value)
+			return node, nil
+		}
+		updated, err := pointerReplaceInPlace(cur, rest, value, depth+1, b)
+		if err != nil {
+			return nil, err
+		}
+		node.Set(key, updated)
+		return node, nil
+
+	case []any:
+		idx, ok := parseArrayIndexStrict(key)
+		if !ok || idx < 0 || idx >= len(node) {
+			return nil, ErrKeyNotFound
+		}
+		if len(rest) == 0 {
+			node[idx] = value
+			return node, nil
+		}
+		updated, err := pointerReplaceInPlace(node[idx], rest, value, depth+1, b)
+		if err != nil {
+			return nil, err
+		}
+		node[idx] = updated
+		return node, nil
+
+	default:
+		return nil, ErrKeyNotFound
 	}
 }
 
@@ -588,30 +723,33 @@ func phpURLEncode(s string) string {
 	return b.String()
 }
 
-// phpURLDecode reproduces PHP's urldecode() byte-for-byte:
-// '+' becomes ' ', valid %XX sequences decode case-insensitively, and malformed
-// '%' sequences are kept literal.
-func phpURLDecode(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
+// strictPHPURLDecode decodes URI fragment percent-encoding and '+' spaces while
+// strictly rejecting malformed '%' sequences and non-UTF-8 byte output.
+func strictPHPURLDecode(s string) (string, error) {
+	out := make([]byte, 0, len(s))
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '+' {
-			b.WriteByte(' ')
-		} else if c == '%' && i+2 < len(s) {
+			out = append(out, ' ')
+		} else if c == '%' {
+			if i+2 >= len(s) {
+				return "", fmt.Errorf("%w: malformed percent-encoding in URI fragment", ErrInvalidPointer)
+			}
 			hi, ok1 := fromHex(s[i+1])
 			lo, ok2 := fromHex(s[i+2])
-			if ok1 && ok2 {
-				b.WriteByte((hi << 4) | lo)
-				i += 2
-				continue
+			if !ok1 || !ok2 {
+				return "", fmt.Errorf("%w: malformed percent-encoding in URI fragment", ErrInvalidPointer)
 			}
-			b.WriteByte(c)
+			out = append(out, (hi<<4)|lo)
+			i += 2
 		} else {
-			b.WriteByte(c)
+			out = append(out, c)
 		}
 	}
-	return b.String()
+	if !utf8.Valid(out) {
+		return "", fmt.Errorf("%w: invalid UTF-8 in decoded URI fragment", ErrInvalidPointer)
+	}
+	return string(out), nil
 }
 
 func fromHex(c byte) (byte, bool) {

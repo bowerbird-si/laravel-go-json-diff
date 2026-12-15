@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 	"testing"
 
 	laravel "go.laravel.com"
@@ -29,13 +28,39 @@ func (f *applyPatchRequest) Rules() validation.Rules {
 	)
 }
 
+func isAllowedProfileField(pointer string) bool {
+	segs, err := jsondiff.SplitPath(pointer)
+	if err != nil {
+		return false
+	}
+	return len(segs) >= 2 && segs[0] == "profile"
+}
+
+func authorizeProfilePatch(patch *jsondiff.Patch) bool {
+	for _, op := range patch.Operations() {
+		// Every operation writes, deletes, or tests op.Path; require it to stay
+		// strictly inside /profile/...
+		if !isAllowedProfileField(op.Path) {
+			return false
+		}
+		// copy reads op.From; move reads AND deletes op.From. Both must stay
+		// strictly inside /profile/... so callers cannot read or delete /role or "".
+		if op.Op == jsondiff.OpCopy || op.Op == jsondiff.OpMove {
+			if !isAllowedProfileField(op.From) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // TestCookbookAuthorizedJSONPatchEndpoint backs the cookbook recipe showing
-// how to validate an untrusted RFC 6902 patch, enforce an allowlist of mutable
-// paths before applying, and map test failures to HTTP 409 Conflict.
+// how to validate an untrusted RFC 6902 patch, authorize decoded path and from
+// segments per operation before applying, and map test failures to HTTP 409.
 func TestCookbookAuthorizedJSONPatchEndpoint(t *testing.T) {
 	t.Parallel()
 
-	currentDoc := []byte(`{"id":42,"role":"member","profile":{"name":"Alex","bio":"Builder"}}`)
+	currentDoc := []byte(`{"id":42,"role":"member","profile":{"name":"Alex","bio":"Builder","draft":"Pending"}}`)
 
 	client := laraveltest.New(t, laravel.Options{
 		Packages: []laravel.Package{laraveljsondiff.New()},
@@ -51,10 +76,8 @@ func TestCookbookAuthorizedJSONPatchEndpoint(t *testing.T) {
 					if err != nil {
 						return web.JSON(map[string]string{"error": "invalid patch"}).WithStatus(http.StatusUnprocessableEntity)
 					}
-					for _, op := range patch.Operations() {
-						if !strings.HasPrefix(op.Path, "/profile/") {
-							return web.JSON(map[string]string{"error": "path not allowed"}).WithStatus(http.StatusForbidden)
-						}
+					if !authorizeProfilePatch(patch) {
+						return web.JSON(map[string]string{"error": "path not allowed"}).WithStatus(http.StatusForbidden)
 					}
 
 					updated, err := patch.ApplyJSON(currentDoc)
@@ -76,10 +99,32 @@ func TestCookbookAuthorizedJSONPatchEndpoint(t *testing.T) {
 	ok.AssertStatus(http.StatusOK)
 	ok.AssertJSONPath("profile.bio", "Maintainer")
 
-	forbidden := client.PostJSON("/api/profile/patch", map[string]any{
+	okCopyMove := client.PostJSON("/api/profile/patch", map[string]any{
+		"patch": `[{"op":"copy","from":"/profile/name","path":"/profile/backup_name"},{"op":"move","from":"/profile/draft","path":"/profile/bio"}]`,
+	})
+	okCopyMove.AssertStatus(http.StatusOK)
+	okCopyMove.AssertJSONPath("profile.backup_name", "Alex")
+	okCopyMove.AssertJSONPath("profile.bio", "Pending")
+
+	forbiddenDest := client.PostJSON("/api/profile/patch", map[string]any{
 		"patch": `[{"op":"replace","path":"/role","value":"admin"}]`,
 	})
-	forbidden.AssertStatus(http.StatusForbidden)
+	forbiddenDest.AssertStatus(http.StatusForbidden)
+
+	forbiddenCopySource := client.PostJSON("/api/profile/patch", map[string]any{
+		"patch": `[{"op":"copy","from":"/role","path":"/profile/bio"}]`,
+	})
+	forbiddenCopySource.AssertStatus(http.StatusForbidden)
+
+	forbiddenCopyRoot := client.PostJSON("/api/profile/patch", map[string]any{
+		"patch": `[{"op":"copy","from":"","path":"/profile/bio"}]`,
+	})
+	forbiddenCopyRoot.AssertStatus(http.StatusForbidden)
+
+	forbiddenMoveSource := client.PostJSON("/api/profile/patch", map[string]any{
+		"patch": `[{"op":"move","from":"/role","path":"/profile/bio"}]`,
+	})
+	forbiddenMoveSource.AssertStatus(http.StatusForbidden)
 
 	conflict := client.PostJSON("/api/profile/patch", map[string]any{
 		"patch": `[{"op":"test","path":"/profile/name","value":"Stale"},{"op":"replace","path":"/profile/bio","value":"Other"}]`,
