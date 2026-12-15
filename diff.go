@@ -188,16 +188,25 @@ func DiffJSON(original, updated []byte, opts ...Option) (*Diff, error) {
 }
 
 func runDiffNormalized(normOrig, normNew any, cfg diffConfig) (*Diff, error) {
+	return runDiffNormalizedWithBudget(normOrig, normNew, cfg, nil)
+}
+
+func runDiffNormalizedWithBudget(normOrig, normNew any, cfg diffConfig, sharedBudget *budget) (*Diff, error) {
 	skipSet := make(map[string]struct{}, len(cfg.skipPaths))
 	for _, p := range cfg.skipPaths {
 		skipSet[p] = struct{}{}
+	}
+
+	b := sharedBudget
+	if b == nil {
+		b = newBudget(cfg.limits)
 	}
 
 	d := &Diff{
 		options:   cfg.flags,
 		skipPaths: skipSet,
 		limits:    cfg.limits,
-		budget:    newBudget(cfg.limits),
+		budget:    b,
 	}
 
 	if (cfg.flags & SkipJSONPatch) == 0 {

@@ -162,10 +162,12 @@ func (r *ValueReplacer) processNode(data any, path string, b *budget, depth int)
 	}
 
 	if check {
-		diff, err := runDiffNormalized(data, r.search, diffConfig{
+		// Share budget b so repeated container comparisons across the document
+		// cannot escape cumulative work and depth limits.
+		diff, err := runDiffNormalizedWithBudget(data, r.search, diffConfig{
 			flags:  StopOnDiff | SkipJSONPatch | SkipJSONMergePatch,
 			limits: r.limits,
-		})
+		}, b)
 		if err != nil {
 			return nil, err
 		}
@@ -183,14 +185,18 @@ func (r *ValueReplacer) processNode(data any, path string, b *budget, depth int)
 		if err := b.chargeNode(16); err != nil {
 			return nil, err
 		}
-		if err := b.preflightChildren(len(node.entries)); err != nil {
+		remaining := len(node.entries)
+		if err := b.reserveChildren(remaining); err != nil {
 			return nil, err
 		}
+		defer func() { b.unreserveChildren(remaining) }()
 		out := &Object{
 			entries: make([]Entry, 0, len(node.entries)),
 			index:   make(map[string]int, len(node.entries)),
 		}
 		for _, e := range node.entries {
+			b.unreserveChildren(1)
+			remaining--
 			if err := b.chargeBytes(len(e.Key)); err != nil {
 				return nil, err
 			}
@@ -207,11 +213,15 @@ func (r *ValueReplacer) processNode(data any, path string, b *budget, depth int)
 		if err := b.chargeNode(16); err != nil {
 			return nil, err
 		}
-		if err := b.preflightChildren(len(node)); err != nil {
+		remaining := len(node)
+		if err := b.reserveChildren(remaining); err != nil {
 			return nil, err
 		}
+		defer func() { b.unreserveChildren(remaining) }()
 		out := make([]any, len(node))
 		for i, item := range node {
+			b.unreserveChildren(1)
+			remaining--
 			childPath := path + "/" + strconv.Itoa(i)
 			updated, err := r.processNode(item, childPath, b, depth+1)
 			if err != nil {

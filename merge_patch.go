@@ -55,6 +55,9 @@ func ApplyMergePatchJSON(original, patch []byte, opts ...Option) ([]byte, error)
 // MergePatch computes an RFC 7396 JSON Merge Patch that transforms original
 // into updated when applied with [ApplyMergePatch].
 //
+// Supported options are [WithLimits], [WithSkipPaths], and
+// [WithOptions]([JSONURIFragmentID]) (to match URI-fragment skip paths).
+//
 // Unlike [Diff.MergePatch] (which follows PHP's JsonDiff::getMergePatch
 // conventions), MergePatch emits whole-array replacements, preserves numeric
 // object keys, and returns updated directly when an unchanged target is not a
@@ -75,11 +78,23 @@ func MergePatch(original, updated any, opts ...Option) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var skipSet map[string]struct{}
+	if len(cfg.skipPaths) > 0 {
+		skipSet = make(map[string]struct{}, len(cfg.skipPaths))
+		for _, p := range cfg.skipPaths {
+			skipSet[p] = struct{}{}
+		}
+	}
+	uriFragment := (cfg.flags & JSONURIFragmentID) != 0
+	rootPath := ""
+	if uriFragment {
+		rootPath = "#"
+	}
 	bOut := newBudget(cfg.limits)
-	return generateRFC7396MergePatch(normOrig, normNew, bOut, 0)
+	return generateRFC7396MergePatch(normOrig, normNew, rootPath, skipSet, uriFragment, bOut, 0)
 }
 
-func generateRFC7396MergePatch(original, updated any, b *budget, depth int) (any, error) {
+func generateRFC7396MergePatch(original, updated any, path string, skipSet map[string]struct{}, uriFragment bool, b *budget, depth int) (any, error) {
 	if err := b.checkDepth(depth); err != nil {
 		return nil, err
 	}
@@ -98,6 +113,16 @@ func generateRFC7396MergePatch(original, updated any, b *budget, depth int) (any
 	}
 	patch := NewObject()
 	for _, e := range origObj.entries {
+		childPath := ""
+		if len(skipSet) > 0 {
+			childPath = path + "/" + EscapeSegment(e.Key, uriFragment)
+			if err := b.checkPath(childPath); err != nil {
+				return nil, err
+			}
+			if _, skip := skipSet[childPath]; skip {
+				continue
+			}
+		}
 		newVal, exists := newObj.Get(e.Key)
 		if !exists {
 			if err := b.chargeNode(len(e.Key) + 8); err != nil {
@@ -113,7 +138,7 @@ func generateRFC7396MergePatch(original, updated any, b *budget, depth int) (any
 		if eq {
 			continue
 		}
-		sub, err := generateRFC7396MergePatch(e.Value, newVal, b, depth+1)
+		sub, err := generateRFC7396MergePatch(e.Value, newVal, childPath, skipSet, uriFragment, b, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -126,6 +151,15 @@ func generateRFC7396MergePatch(original, updated any, b *budget, depth int) (any
 	for _, e := range newObj.entries {
 		if origObj.Has(e.Key) {
 			continue
+		}
+		if len(skipSet) > 0 {
+			childPath := path + "/" + EscapeSegment(e.Key, uriFragment)
+			if err := b.checkPath(childPath); err != nil {
+				return nil, err
+			}
+			if _, skip := skipSet[childPath]; skip {
+				continue
+			}
 		}
 		if err := b.chargeBytes(len(e.Key)); err != nil {
 			return nil, err

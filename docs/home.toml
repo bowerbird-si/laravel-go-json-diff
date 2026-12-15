@@ -1,5 +1,5 @@
 tagline = "Go port of swaggest/json-diff: unordered JSON diff, RFC 6902 patch, RFC 7396 merge patch, and RFC 6901 pointer."
-lead = "Computes unordered JSON diffs with key-order and array rearrangement, generates and applies RFC 6902 JSON Patches and RFC 7396 JSON Merge Patches, resolves RFC 6901 JSON Pointers, and enforces bounded depth, document size, node count, and patch operation limits on untrusted inputs. Ships a stdlib-only core package and a Laravel for Go adapter, verified against 133 PHP-generated fixtures."
+lead = "Computes unordered JSON diffs with key-order and array rearrangement, generates and applies RFC 6902 JSON Patches and RFC 7396 JSON Merge Patches, resolves RFC 6901 JSON Pointers, and enforces bounded depth, document size, node count, and patch operation limits on untrusted inputs. Ships a stdlib-only core package and a Laravel for Go adapter, verified against 148 PHP-generated fixtures."
 install = "go get github.com/bowerbird-si/laravel-go-json-diff"
 
 [[feature]]
@@ -12,7 +12,7 @@ text = "Imports, exports, validates, and atomically applies add, remove, replace
 
 [[feature]]
 title = "RFC 7396 JSON Merge Patch"
-text = "Applies merge patches without mutating caller inputs and generates minimal round-trip merge patches from Diff.MergePatch()."
+text = "Applies merge patches without mutating caller inputs and generates strict RFC 7396 merge patches with MergePatch() alongside PHP-compatible Diff.MergePatch()."
 
 [[feature]]
 title = "RFC 6901 JSON Pointer"

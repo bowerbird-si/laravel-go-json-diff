@@ -247,4 +247,19 @@ func TestPointerRuleURIFragmentOptionAndRawMessagePatch(t *testing.T) {
 	if err != nil || len(vErrs) > 0 {
 		t.Fatalf("expected valid form, got errs=%v err=%v", vErrs, err)
 	}
+
+	// Raw invalid UTF-8 bytes in json.RawMessage patch must be rejected by PatchRule.
+	badUTF8 := &rawForm{
+		Patch:   json.RawMessage("[{\"op\":\"add\",\"path\":\"/\xff\",\"value\":1}]"),
+		Pointer: "/ok",
+	}
+	vErrs, err = validation.Validate(ctx, badUTF8,
+		rule.Field(&badUTF8.Patch, laraveljsondiff.PatchRule()),
+	)
+	if err != nil {
+		t.Fatalf("unexpected validation error: %v", err)
+	}
+	if len(vErrs) == 0 {
+		t.Fatal("expected PatchRule to reject raw invalid UTF-8 bytes")
+	}
 }

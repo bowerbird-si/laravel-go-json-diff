@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"unicode/utf8"
 )
 
 // PatchFlag configures [Patch.Apply] and [Patch.ApplyContinueOnError].
@@ -299,6 +300,9 @@ func ImportPatchJSON(data []byte, opts ...PatchOption) (*Patch, error) {
 func decodePatchJSONStrict(data []byte, limits Limits) ([]any, error) {
 	if len(data) > limits.MaxDocumentBytes {
 		return nil, ErrDocumentTooLarge
+	}
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("%w: invalid UTF-8", ErrInvalidJSON)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
@@ -667,20 +671,18 @@ func (p *Patch) applyOne(
 		if slices.Equal(fromItems, pathItems) {
 			return current, nil
 		}
-		removedDoc, _, err := pointerRemoveInPlace(current, fromItems, ptrFlags, 0, b)
+		removedDoc, _, undoRemove, err := pointerRemoveInPlaceWithUndo(current, fromItems, ptrFlags, 0, b)
 		if err != nil {
 			return current, err
 		}
 		*pointerField = "path"
 		addedDoc, addErr := pointerAddInPlace(removedDoc, pathItems, val, ptrFlags, b, 0)
 		if addErr != nil {
-			if !stopOnError && !isResourceLimitError(addErr) {
-				// Roll back the source removal so failed moves remain transactional
-				// in ApplyContinueOnError.
-				restored, rErr := pointerAddInPlace(removedDoc, fromItems, val, ptrFlags, newBudget(limits), 0)
-				if rErr == nil {
-					return restored, addErr
-				}
+			// Restore the exact pre-move document and object key order on every
+			// failure (including resource-limit errors) so current never leaks a
+			// partial deletion.
+			if undoRemove != nil {
+				undoRemove()
 			}
 			return current, addErr
 		}

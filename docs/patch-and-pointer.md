@@ -37,9 +37,9 @@ Encode a patch back to JSON with `patch.MarshalJSON()` or export ordered operati
 
 - `patch.Apply(doc)` operates on a bounded deep copy and stops on the first error, leaving `doc` untouched on both success and failure.
 - `patch.ApplyJSON(rawJSON)` decodes under `Limits`, applies atomically, and marshals the patched JSON bytes bounded by `Limits.MaxDocumentBytes`.
-- `patch.ApplyContinueOnError(doc)` collects operation failures in `[]error` and continues to subsequent operations. Each individual operation is transactional: if a `move` fails at its destination `path`, the source `from` value is restored in the working document so later operations do not observe a half-applied deletion. Resource-limit errors (`ErrMaxNodesExceeded`, `ErrDocumentTooLarge`, `ErrMaxDepthExceeded`, `ErrMaxPatchOpsExceeded`, `ErrWorkLimitExceeded`, `ErrPathTooLong`) still abort immediately to protect the process.
+- `patch.ApplyContinueOnError(doc)` collects operation failures in `[]error` and continues to subsequent operations. Each individual operation is transactional: if a `move` fails at its destination `path` for any reason (including a resource-limit error), the source `from` value is restored in place with its original key order so later operations and the returned document do not observe a half-applied deletion. Resource-limit errors (`ErrMaxNodesExceeded`, `ErrDocumentTooLarge`, `ErrMaxDepthExceeded`, `ErrMaxPatchOpsExceeded`, `ErrWorkLimitExceeded`, `ErrPathTooLong`) still abort immediately to protect the process.
 - `patch.Op(op)` enforces `Limits.MaxPatchOps` before appending; inspect `patch.Err()` if you construct patches programmatically, or call `patch.Validate()` to pre-validate all JSON Pointers before applying.
-- RFC 6902 `test` uses type-aware JSON equality (`{}` never equals `[]`) with exact mathematical number comparison (`1` equals `1.0`).
+- RFC 6902 `test` uses type-aware JSON equality (`{}` never equals `[]`) with mathematical number comparison (`1` equals `1.0`). JSON numbers are represented as exact `int64` integers or IEEE-754 `float64` values that round-trip without decimal precision loss; numeric tokens that silently lose precision (such as `9007199254740993.0` or `1.00000000000000001`) are rejected with `ErrInvalidJSON` so preconditions cannot pass due to silent rounding.
 
 Enable `jsondiff.PatchStrictMode` via `jsondiff.WithPatchFlags(jsondiff.PatchStrictMode)` or `patch.SetFlags(jsondiff.PatchStrictMode)` to reject adding non-numeric object keys to an empty JSON array `[]`.
 
@@ -69,7 +69,7 @@ updated, err := jsondiff.ApplyMergePatchJSON(
 
 Null values in a merge patch object delete keys; non-object patch values replace the target document. Because RFC 7396 uses `null` exclusively to mean "delete key", an explicit `null` property value in the updated document cannot be round-tripped by any JSON Merge Patch; use RFC 6902 (`Patch`) when explicit `null` members or element-level array edits are required.
 
-`Diff.MergePatch()` follows PHP `JsonDiff::getMergePatch()` conventions (including sparse rearranged array outputs), whereas standalone `jsondiff.MergePatch(original, updated)` emits strict RFC 7396 patches (whole-array replacements, preserved numeric object keys, and direct target values for unchanged non-objects).
+`Diff.MergePatch()` follows PHP `JsonDiff::getMergePatch()` conventions (with whole-array replacements on array edits/appends, while retaining PHP sparse rearranged arrays and object-key `"0"` behavior), whereas standalone `jsondiff.MergePatch(original, updated, opts...)` emits strict RFC 7396 patches (whole-array replacements, preserved numeric object keys, direct target values for unchanged non-objects, and `WithSkipPaths` support).
 
 ## RFC 6901 JSON Pointer
 

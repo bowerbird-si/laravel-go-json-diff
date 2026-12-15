@@ -12,8 +12,8 @@ url = "https://github.com/swaggest/json-diff"
 [fixtures]
 # The fixtures come from their owner, the Rust port of swaggest/json-diff.
 # `scripts/kit parity sync` copies them into `path`; ability ids are shared.
-count = 133
-source = "github.com/bowerbird-si/laravel-rust-json-diff@afa646025d8d4683c9388b9e85b9ba0c597f4be9:conformance/fixtures"
+count = 148
+source = "github.com/bowerbird-si/laravel-rust-json-diff@ded20219b37f2dbe2d63b0c99ea4c84412f267a7:conformance/fixtures"
 path = "testdata/conformance"
 
 [parity]
@@ -117,9 +117,11 @@ id = "diff.get_merge_patch"
 upstream = "JsonDiff::getMergePatch() generating RFC 7396 JSON Merge Patch"
 status = "covered"
 core = true
+reason = "Matches PHP JsonDiff::getMergePatch() on all conformance fixtures while emitting RFC 7396 whole-array replacements on array append/edit (for example [1] -> [1,2] emits [1,2] rather than PHP's {\"1\":2}); standalone MergePatch() additionally preserves numeric object keys and unchanged non-object targets."
 tests = [
   "conformance_test.go::TestConformanceDiff",
   "conformance_test.go::TestConformanceRFC7396Examples",
+  "gate_fixes_test.go::TestMergePatchGenerationEdgeCases",
   "testdata/conformance/diff.json#diff-object-to-array-and-array-to-object",
 ]
 
@@ -488,4 +490,203 @@ tests = [
   "testdata/conformance/hash-and-replace.json#value-replace-object-unordered-match",
   "testdata/conformance/hash-and-replace.json#value-replace-with-path-filter",
   "testdata/conformance/hash-and-replace.json#value-replace-scalar",
+]
+
+[[ability]]
+id = "diff.object_array_transition"
+upstream = "JsonDiff container-kind transition between JSON object and JSON array"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestConformanceDiff",
+  "testdata/conformance/diff.json#diff-empty-array-to-object",
+  "testdata/conformance/diff.json#diff-object-to-array-and-array-to-object",
+]
+
+[[ability]]
+id = "diff.rearrange_shrink_dense"
+upstream = "JsonDiff::REARRANGE_ARRAYS output when earlier elements are removed"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestConformanceDiff",
+  "testdata/conformance/diff.json#diff-rearrange-arrays-strip-first",
+]
+
+[[ability]]
+id = "patch.ops.types"
+upstream = "JsonPatch\\OpPath, OpPathValue, OpPathFrom, Add, Remove, Replace, Move, Copy, Test"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestPatchOpBuilderAllSixOps",
+  "core_test.go::TestJsonPatchImportErrorsAndApply",
+]
+
+[[ability]]
+id = "patch.set_flags"
+upstream = "JsonPatch::setFlags($flags)"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestPatchTolerateAssociativeArraysEnabledVsDisabled",
+  "core_test.go::TestJsonPatchImportErrorsAndApply",
+]
+
+[[ability]]
+id = "patch.apply.test_rfc6902_equality"
+upstream = "JsonPatch::apply() test operation equality semantics (RFC 6902 Section 4.6)"
+status = "diverged"
+core = false
+reason = "RFC 6902 test uses type-aware JSON equality ({} != []) with mathematical numeric comparison (1 == 1.0) and rejects precision-losing float tokens rather than reusing PHP's diff equality."
+tests = [
+  "gate_fixes_test.go::TestRFC6902TestTypeAwareAndNumericEquality",
+  "gate_fixes_test.go::TestNumericPrecisionRejectionAndComparison",
+]
+
+[[ability]]
+id = "patch.apply.atomic_rollback"
+upstream = "JsonPatch::apply(&$original, true) mutation behaviour on failure"
+status = "diverged"
+core = false
+reason = "Patch.Apply operates on a bounded copy without mutating caller inputs, and ApplyContinueOnError rolls back failed move removals in place (preserving exact object key order on every failure, including resource-limit errors)."
+tests = [
+  "gate_fixes_test.go::TestContinueOnErrorFailedMoveIsTransactional",
+  "gate_fixes_test.go::TestApplyContinueOnErrorMoveRollbackKeyOrderAndResourceLimit",
+]
+
+[[ability]]
+id = "patch.flags.uri_fragment_pointers"
+upstream = "JsonPatch::apply() pointer format acceptance"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestConformancePatch",
+  "conformance_test.go::TestConformancePointer",
+  "testdata/conformance/pointer.json#pointer-rfc6901-s6-uri-percent-key",
+]
+
+[[ability]]
+id = "patch.errors.metadata"
+upstream = "InvalidFieldTypeException, MissingFieldException, UnknownOperationException, PathException, PatchTestOperationFailedException accessors"
+status = "covered"
+core = false
+tests = [
+  "core_test.go::TestJsonPatchImportErrorsAndApply",
+  "conformance_test.go::TestConformancePatch",
+]
+
+[[ability]]
+id = "merge_patch.apply.non_object_empty_patch"
+upstream = "JsonMergePatch::apply() on non-object target with {} or null-only patch"
+status = "diverged"
+core = false
+reason = "ApplyMergePatch follows RFC 7396 Section 2: applying {} or a null-only object patch to a non-object target returns {} rather than leaving the scalar unchanged as PHP does."
+tests = [
+  "conformance_test.go::TestRFC7396NonObjectWithEmptyOrNullOnlyPatch",
+  "core_test.go::TestJsonMergePatchRFC7396",
+]
+
+[[ability]]
+id = "merge_patch.diff.unchanged_and_null_members"
+upstream = "JsonDiff::getMergePatch() on unchanged non-object roots and newly added null object members"
+status = "diverged"
+core = false
+reason = "Diff.MergePatch() emits RFC 7396 whole-array replacements on array edits/appends ([1] -> [1,2] emits [1,2] rather than PHP's {\"1\":2}), and standalone MergePatch() preserves numeric object keys and returns unchanged non-objects directly; RFC 7396 cannot distinguish explicit null members from deletions."
+tests = [
+  "gate_fixes_test.go::TestMergePatchGenerationEdgeCases",
+  "gate_fixes_test.go::TestMergePatchWithSkipPaths",
+]
+
+[[ability]]
+id = "pointer.uri_fragment_rfc3986"
+upstream = "JsonPointer URI fragment encoding/decoding and strict tilde escape validation"
+status = "diverged"
+core = false
+reason = "SplitPath strictly rejects invalid UTF-8, invalid tilde escapes (anything other than ~0/~1), and malformed %XX escapes in URI fragments, while retaining PHP's + -> space URI-fragment decoding for upstream fixture compatibility."
+tests = [
+  "gate_fixes_test.go::TestDuplicatePatchKeysAndStrictPointers",
+  "gate_fixes_test.go::TestStrictRawUTF8AndSegmentEscapedLength",
+]
+
+[[ability]]
+id = "pointer.flags.recursive_key_creation"
+upstream = "JsonPointer::RECURSIVE_KEY_CREATION (default flag for add)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformancePointer",
+  "testdata/conformance/pointer.json#pointer-add-recursive-key-creation",
+]
+
+[[ability]]
+id = "pointer.flags.strict_mode"
+upstream = "JsonPointer::STRICT_MODE"
+status = "covered"
+core = false
+tests = [
+  "core_test.go::TestJsonPointerAllOperations",
+  "conformance_test.go::TestConformancePatch",
+  "testdata/conformance/patch.json#patch-empty-array-to-object-strict-mode-fails",
+]
+
+[[ability]]
+id = "pointer.flags.skip_if_isset"
+upstream = "JsonPointer::SKIP_IF_ISSET"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestConformancePointer",
+  "testdata/conformance/pointer.json#pointer-add-skip-if-isset-preserves-existing",
+]
+
+[[ability]]
+id = "pointer.flags.tolerate_associative_arrays"
+upstream = "JsonPointer::TOLERATE_ASSOCIATIVE_ARRAYS"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestPatchTolerateAssociativeArraysEnabledVsDisabled",
+  "core_test.go::TestJsonPointerAllOperations",
+]
+
+[[ability]]
+id = "pointer.remove.root"
+upstream = "JsonPointer::remove(&$holder, []) on the root document"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestConformancePointer",
+  "core_test.go::TestJsonPointerAllOperations",
+]
+
+[[ability]]
+id = "hash.construct"
+upstream = "JsonHash::__construct($options = 0)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceHashAndReplace",
+  "gate_fixes_test.go::TestJsonHashExponentFloatPHPParity",
+]
+
+[[ability]]
+id = "value_replace.construct"
+upstream = "JsonValueReplace::__construct($search, $replace, $pathFilter = null)"
+status = "covered"
+core = false
+tests = [
+  "conformance_test.go::TestConformanceHashAndReplace",
+  "core_test.go::TestValueReplacer",
+]
+
+[[ability]]
+id = "value_replace.path_filter_regex"
+upstream = "JsonValueReplace path filter regex syntax and bounds"
+status = "diverged"
+core = false
+reason = "ValueReplacer compiles path filters with Go's linear-time RE2 regexp engine using plain RE2 patterns (without PCRE delimiters) bounded by MaxPatternLength, and resets AffectedPaths() on each Process() call."
+tests = [
+  "core_test.go::TestValueReplacer",
+  "core_test.go::TestSecurityLimits",
 ]

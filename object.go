@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Entry represents a single key-value pair in an ordered JSON [*Object].
@@ -115,6 +116,34 @@ func (o *Object) Delete(key string) bool {
 	return true
 }
 
+// insertAt restores (key, value) at position idx, preserving exact key order
+// for transactional rollback. If key already exists, its value is updated in
+// place.
+func (o *Object) insertAt(idx int, key string, value any) {
+	if o == nil {
+		return
+	}
+	if o.index == nil {
+		o.index = make(map[string]int)
+	}
+	if existing, ok := o.index[key]; ok {
+		o.entries[existing].Value = value
+		return
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	if idx > len(o.entries) {
+		idx = len(o.entries)
+	}
+	o.entries = append(o.entries, Entry{})
+	copy(o.entries[idx+1:], o.entries[idx:])
+	o.entries[idx] = Entry{Key: key, Value: value}
+	for i := idx; i < len(o.entries); i++ {
+		o.index[o.entries[i].Key] = i
+	}
+}
+
 // deleteBatch removes every key in doomed in a single O(len(o.entries)) pass.
 func (o *Object) deleteBatch(doomed map[string]struct{}) {
 	if o == nil || len(doomed) == 0 || len(o.entries) == 0 {
@@ -200,11 +229,15 @@ func toPlainValueBounded(v any, b *budget, depth int) (any, error) {
 		if err := b.chargeNode(16); err != nil {
 			return nil, err
 		}
-		if err := b.preflightChildren(len(x.entries)); err != nil {
+		remaining := len(x.entries)
+		if err := b.reserveChildren(remaining); err != nil {
 			return nil, err
 		}
+		defer func() { b.unreserveChildren(remaining) }()
 		m := make(map[string]any, len(x.entries))
 		for _, e := range x.entries {
+			b.unreserveChildren(1)
+			remaining--
 			if err := b.chargeBytes(len(e.Key)); err != nil {
 				return nil, err
 			}
@@ -229,11 +262,15 @@ func toPlainValueBounded(v any, b *budget, depth int) (any, error) {
 		if err := b.chargeNode(16); err != nil {
 			return nil, err
 		}
-		if err := b.preflightChildren(len(x)); err != nil {
+		remaining := len(x)
+		if err := b.reserveChildren(remaining); err != nil {
 			return nil, err
 		}
+		defer func() { b.unreserveChildren(remaining) }()
 		out := make([]any, len(x))
 		for i, item := range x {
+			b.unreserveChildren(1)
+			remaining--
 			cv, err := toPlainValueBounded(item, b, nextDepth)
 			if err != nil {
 				return nil, err
@@ -321,117 +358,208 @@ func MarshalJSONWithLimits(v any, limits Limits) ([]byte, error) {
 	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
-	if p, ok := v.(*Patch); ok {
-		if p == nil {
-			return []byte("[]"), nil
-		}
-		if p.buildErr != nil {
-			return nil, p.buildErr
-		}
-		if len(p.operations) > limits.MaxPatchOps {
-			return nil, ErrMaxPatchOpsExceeded
-		}
-		v = p.Export()
-	}
 	var buf bytes.Buffer
 	b := newBudget(limits)
+	if p, ok := v.(*Patch); ok {
+		if err := writePatchJSON(&buf, p, b); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
 	if err := writeJSONValue(&buf, v, b, 0); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
-func checkBufLimit(buf *bytes.Buffer, limits Limits) error {
-	if buf.Len() > limits.MaxDocumentBytes {
+// writePatchJSON streams a *Patch directly to JSON without materializing an
+// intermediate Export() slice, enforcing MaxPatchOps, MaxDepth, MaxNodes, and
+// MaxDocumentBytes incrementally.
+func writePatchJSON(buf *bytes.Buffer, p *Patch, b *budget) error {
+	maxBytes := b.limits.MaxDocumentBytes
+	if p == nil {
+		if err := b.chargeNode(2); err != nil {
+			return err
+		}
+		return appendBoundedString(buf, "[]", maxBytes)
+	}
+	if p.buildErr != nil {
+		return p.buildErr
+	}
+	if len(p.operations) > b.limits.MaxPatchOps {
+		return ErrMaxPatchOpsExceeded
+	}
+	if err := b.checkDepth(1); err != nil {
+		return err
+	}
+	if err := b.chargeNode(2); err != nil {
+		return err
+	}
+	remaining := len(p.operations)
+	if err := b.reserveChildren(remaining); err != nil {
+		return err
+	}
+	defer func() { b.unreserveChildren(remaining) }()
+
+	if err := appendBoundedByte(buf, '[', maxBytes); err != nil {
+		return err
+	}
+	for i, op := range p.operations {
+		b.unreserveChildren(1)
+		remaining--
+		if i > 0 {
+			if err := appendBoundedByte(buf, ',', maxBytes); err != nil {
+				return err
+			}
+		}
+		if err := b.checkDepth(2); err != nil {
+			return err
+		}
+		if err := b.chargeNode(2); err != nil {
+			return err
+		}
+		if err := appendBoundedString(buf, `{"op":`, maxBytes); err != nil {
+			return err
+		}
+		if err := b.chargeNode(len(op.Op) + 6); err != nil {
+			return err
+		}
+		if err := writeJSONString(buf, string(op.Op), maxBytes); err != nil {
+			return err
+		}
+		if err := appendBoundedString(buf, `,"path":`, maxBytes); err != nil {
+			return err
+		}
+		if err := b.chargeNode(len(op.Path) + 8); err != nil {
+			return err
+		}
+		if err := writeJSONString(buf, op.Path, maxBytes); err != nil {
+			return err
+		}
+		if op.From != "" || op.Op == OpMove || op.Op == OpCopy {
+			if err := appendBoundedString(buf, `,"from":`, maxBytes); err != nil {
+				return err
+			}
+			if err := b.chargeNode(len(op.From) + 8); err != nil {
+				return err
+			}
+			if err := writeJSONString(buf, op.From, maxBytes); err != nil {
+				return err
+			}
+		}
+		if op.HasValue {
+			if err := appendBoundedString(buf, `,"value":`, maxBytes); err != nil {
+				return err
+			}
+			if err := b.chargeBytes(9); err != nil {
+				return err
+			}
+			if err := writeJSONValue(buf, op.Value, b, 2); err != nil {
+				return err
+			}
+		}
+		if err := appendBoundedByte(buf, '}', maxBytes); err != nil {
+			return err
+		}
+	}
+	return appendBoundedByte(buf, ']', maxBytes)
+}
+
+func appendBoundedByte(buf *bytes.Buffer, c byte, maxBytes int) error {
+	if buf.Len()+1 > maxBytes {
 		return ErrDocumentTooLarge
 	}
+	buf.WriteByte(c)
+	return nil
+}
+
+func appendBoundedString(buf *bytes.Buffer, s string, maxBytes int) error {
+	if len(s) > maxBytes || buf.Len() > maxBytes-len(s) {
+		return ErrDocumentTooLarge
+	}
+	buf.WriteString(s)
+	return nil
+}
+
+func appendBoundedBytes(buf *bytes.Buffer, p []byte, maxBytes int) error {
+	if len(p) > maxBytes || buf.Len() > maxBytes-len(p) {
+		return ErrDocumentTooLarge
+	}
+	buf.Write(p)
 	return nil
 }
 
 func writeJSONValue(buf *bytes.Buffer, v any, b *budget, depth int) error {
+	maxBytes := b.limits.MaxDocumentBytes
 	switch x := v.(type) {
 	case nil:
 		if err := b.chargeNode(4); err != nil {
 			return err
 		}
-		buf.WriteString("null")
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, "null", maxBytes)
 	case bool:
 		if err := b.chargeNode(5); err != nil {
 			return err
 		}
 		if x {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
+			return appendBoundedString(buf, "true", maxBytes)
 		}
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, "false", maxBytes)
 	case string:
 		if err := b.chargeNode(len(x) + 2); err != nil {
 			return err
 		}
-		writeJSONString(buf, x)
-		return checkBufLimit(buf, b.limits)
+		return writeJSONString(buf, x, maxBytes)
 	case int:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatInt(int64(x), 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatInt(int64(x), 10), maxBytes)
 	case int8:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatInt(int64(x), 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatInt(int64(x), 10), maxBytes)
 	case int16:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatInt(int64(x), 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatInt(int64(x), 10), maxBytes)
 	case int32:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatInt(int64(x), 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatInt(int64(x), 10), maxBytes)
 	case int64:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatInt(x, 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatInt(x, 10), maxBytes)
 	case uint:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatUint(uint64(x), 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatUint(uint64(x), 10), maxBytes)
 	case uint8:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatUint(uint64(x), 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatUint(uint64(x), 10), maxBytes)
 	case uint16:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatUint(uint64(x), 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatUint(uint64(x), 10), maxBytes)
 	case uint32:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatUint(uint64(x), 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatUint(uint64(x), 10), maxBytes)
 	case uint64:
 		if err := b.chargeNode(8); err != nil {
 			return err
 		}
-		buf.WriteString(strconv.FormatUint(x, 10))
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedString(buf, strconv.FormatUint(x, 10), maxBytes)
 	case float32:
 		f := float64(x)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
@@ -444,11 +572,13 @@ func writeJSONValue(buf *bytes.Buffer, v any, b *budget, depth int) error {
 		if err != nil {
 			return err
 		}
-		buf.Write(raw)
-		if !bytes.ContainsAny(raw, ".eE") {
-			buf.WriteString(".0")
+		if err := appendBoundedBytes(buf, raw, maxBytes); err != nil {
+			return err
 		}
-		return checkBufLimit(buf, b.limits)
+		if !bytes.ContainsAny(raw, ".eE") {
+			return appendBoundedString(buf, ".0", maxBytes)
+		}
+		return nil
 	case float64:
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return ErrInvalidValue
@@ -460,11 +590,13 @@ func writeJSONValue(buf *bytes.Buffer, v any, b *budget, depth int) error {
 		if err != nil {
 			return err
 		}
-		buf.Write(raw)
-		if !bytes.ContainsAny(raw, ".eE") {
-			buf.WriteString(".0")
+		if err := appendBoundedBytes(buf, raw, maxBytes); err != nil {
+			return err
 		}
-		return checkBufLimit(buf, b.limits)
+		if !bytes.ContainsAny(raw, ".eE") {
+			return appendBoundedString(buf, ".0", maxBytes)
+		}
+		return nil
 	case json.Number:
 		parsed, err := parseJSONNumber(x.String())
 		if err != nil {
@@ -476,8 +608,7 @@ func writeJSONValue(buf *bytes.Buffer, v any, b *budget, depth int) error {
 			if err := b.chargeNode(4); err != nil {
 				return err
 			}
-			buf.WriteString("null")
-			return checkBufLimit(buf, b.limits)
+			return appendBoundedString(buf, "null", maxBytes)
 		}
 		nextDepth := depth + 1
 		if err := b.checkDepth(nextDepth); err != nil {
@@ -486,35 +617,42 @@ func writeJSONValue(buf *bytes.Buffer, v any, b *budget, depth int) error {
 		if err := b.chargeNode(2); err != nil {
 			return err
 		}
-		if err := b.preflightChildren(len(x.entries)); err != nil {
+		remaining := len(x.entries)
+		if err := b.reserveChildren(remaining); err != nil {
 			return err
 		}
-		buf.WriteByte('{')
+		defer func() { b.unreserveChildren(remaining) }()
+		if err := appendBoundedByte(buf, '{', maxBytes); err != nil {
+			return err
+		}
 		for i, e := range x.entries {
+			b.unreserveChildren(1)
+			remaining--
 			if i > 0 {
-				buf.WriteByte(',')
+				if err := appendBoundedByte(buf, ',', maxBytes); err != nil {
+					return err
+				}
 			}
 			if err := b.chargeBytes(len(e.Key) + 3); err != nil {
 				return err
 			}
-			writeJSONString(buf, e.Key)
-			buf.WriteByte(':')
-			if err := checkBufLimit(buf, b.limits); err != nil {
+			if err := writeJSONString(buf, e.Key, maxBytes); err != nil {
+				return err
+			}
+			if err := appendBoundedByte(buf, ':', maxBytes); err != nil {
 				return err
 			}
 			if err := writeJSONValue(buf, e.Value, b, nextDepth); err != nil {
 				return err
 			}
 		}
-		buf.WriteByte('}')
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedByte(buf, '}', maxBytes)
 	case []any:
 		if x == nil {
 			if err := b.chargeNode(2); err != nil {
 				return err
 			}
-			buf.WriteString("[]")
-			return checkBufLimit(buf, b.limits)
+			return appendBoundedString(buf, "[]", maxBytes)
 		}
 		nextDepth := depth + 1
 		if err := b.checkDepth(nextDepth); err != nil {
@@ -523,27 +661,33 @@ func writeJSONValue(buf *bytes.Buffer, v any, b *budget, depth int) error {
 		if err := b.chargeNode(2); err != nil {
 			return err
 		}
-		if err := b.preflightChildren(len(x)); err != nil {
+		remaining := len(x)
+		if err := b.reserveChildren(remaining); err != nil {
 			return err
 		}
-		buf.WriteByte('[')
+		defer func() { b.unreserveChildren(remaining) }()
+		if err := appendBoundedByte(buf, '[', maxBytes); err != nil {
+			return err
+		}
 		for i, item := range x {
+			b.unreserveChildren(1)
+			remaining--
 			if i > 0 {
-				buf.WriteByte(',')
+				if err := appendBoundedByte(buf, ',', maxBytes); err != nil {
+					return err
+				}
 			}
 			if err := writeJSONValue(buf, item, b, nextDepth); err != nil {
 				return err
 			}
 		}
-		buf.WriteByte(']')
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedByte(buf, ']', maxBytes)
 	case map[string]any:
 		if x == nil {
 			if err := b.chargeNode(4); err != nil {
 				return err
 			}
-			buf.WriteString("null")
-			return checkBufLimit(buf, b.limits)
+			return appendBoundedString(buf, "null", maxBytes)
 		}
 		nextDepth := depth + 1
 		if err := b.checkDepth(nextDepth); err != nil {
@@ -552,41 +696,131 @@ func writeJSONValue(buf *bytes.Buffer, v any, b *budget, depth int) error {
 		if err := b.chargeNode(2); err != nil {
 			return err
 		}
-		if err := b.preflightChildren(len(x)); err != nil {
+		remaining := len(x)
+		if err := b.reserveChildren(remaining); err != nil {
 			return err
 		}
+		defer func() { b.unreserveChildren(remaining) }()
 		keys := slices.Sorted(maps.Keys(x))
-		buf.WriteByte('{')
+		if err := appendBoundedByte(buf, '{', maxBytes); err != nil {
+			return err
+		}
 		for i, k := range keys {
+			b.unreserveChildren(1)
+			remaining--
 			if i > 0 {
-				buf.WriteByte(',')
+				if err := appendBoundedByte(buf, ',', maxBytes); err != nil {
+					return err
+				}
 			}
 			if err := b.chargeBytes(len(k) + 3); err != nil {
 				return err
 			}
-			writeJSONString(buf, k)
-			buf.WriteByte(':')
-			if err := checkBufLimit(buf, b.limits); err != nil {
+			if err := writeJSONString(buf, k, maxBytes); err != nil {
+				return err
+			}
+			if err := appendBoundedByte(buf, ':', maxBytes); err != nil {
 				return err
 			}
 			if err := writeJSONValue(buf, x[k], b, nextDepth); err != nil {
 				return err
 			}
 		}
-		buf.WriteByte('}')
-		return checkBufLimit(buf, b.limits)
+		return appendBoundedByte(buf, '}', maxBytes)
 	default:
 		return fmt.Errorf("%w: %T", ErrInvalidValue, v)
 	}
 }
 
-func writeJSONString(buf *bytes.Buffer, s string) {
-	var tmp bytes.Buffer
-	enc := json.NewEncoder(&tmp)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(s)
-	b := bytes.TrimSuffix(tmp.Bytes(), []byte{'\n'})
-	buf.Write(b)
+const jsonHexDigits = "0123456789abcdef"
+
+// writeJSONString streams a JSON-escaped string directly into buf (matching
+// encoding/json with SetEscapeHTML(false)) while enforcing maxBytes before
+// every write so escaped expansion never exceeds MaxDocumentBytes.
+func writeJSONString(buf *bytes.Buffer, s string, maxBytes int) error {
+	if err := appendBoundedByte(buf, '"', maxBytes); err != nil {
+		return err
+	}
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			switch b {
+			case '"':
+				if err := appendBoundedString(buf, `\"`, maxBytes); err != nil {
+					return err
+				}
+			case '\\':
+				if err := appendBoundedString(buf, `\\`, maxBytes); err != nil {
+					return err
+				}
+			case '\b':
+				if err := appendBoundedString(buf, `\b`, maxBytes); err != nil {
+					return err
+				}
+			case '\f':
+				if err := appendBoundedString(buf, `\f`, maxBytes); err != nil {
+					return err
+				}
+			case '\n':
+				if err := appendBoundedString(buf, `\n`, maxBytes); err != nil {
+					return err
+				}
+			case '\r':
+				if err := appendBoundedString(buf, `\r`, maxBytes); err != nil {
+					return err
+				}
+			case '\t':
+				if err := appendBoundedString(buf, `\t`, maxBytes); err != nil {
+					return err
+				}
+			default:
+				if b < 0x20 {
+					var esc [6]byte
+					esc[0] = '\\'
+					esc[1] = 'u'
+					esc[2] = '0'
+					esc[3] = '0'
+					esc[4] = jsonHexDigits[b>>4]
+					esc[5] = jsonHexDigits[b&0x0f]
+					if err := appendBoundedBytes(buf, esc[:], maxBytes); err != nil {
+						return err
+					}
+				} else {
+					if err := appendBoundedByte(buf, b, maxBytes); err != nil {
+						return err
+					}
+				}
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if err := appendBoundedString(buf, `\ufffd`, maxBytes); err != nil {
+				return err
+			}
+			i++
+			continue
+		}
+		if r == '\u2028' {
+			if err := appendBoundedString(buf, `\u2028`, maxBytes); err != nil {
+				return err
+			}
+			i += size
+			continue
+		}
+		if r == '\u2029' {
+			if err := appendBoundedString(buf, `\u2029`, maxBytes); err != nil {
+				return err
+			}
+			i += size
+			continue
+		}
+		if err := appendBoundedString(buf, s[i:i+size], maxBytes); err != nil {
+			return err
+		}
+		i += size
+	}
+	return appendBoundedByte(buf, '"', maxBytes)
 }
 
 // ParseOption configures [ParseJSON].
@@ -629,6 +863,9 @@ func ParseJSON(data []byte, opts ...ParseOption) (any, error) {
 func parseJSONWithLimits(data []byte, limits Limits) (any, error) {
 	if len(data) > limits.MaxDocumentBytes {
 		return nil, ErrDocumentTooLarge
+	}
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("%w: invalid UTF-8", ErrInvalidJSON)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
@@ -741,9 +978,15 @@ func decodeFromToken(dec *json.Decoder, tok json.Token, b *budget, depth int) (a
 	}
 }
 
-// parseJSONNumber matches PHP's json_decode numeric typing:
-// integer tokens (no '.', 'e', or 'E') that fit in int64 become int64;
-// fractional, exponential, or out-of-range integer tokens become float64.
+// parseJSONNumber matches PHP's json_decode numeric typing while rejecting
+// numbers that lose decimal precision when converted to int64/float64:
+//   - integer tokens (no '.', 'e', or 'E') fitting in int64 become exact int64;
+//   - fractional, exponential, or out-of-range tokens become float64 only if
+//     the shortest decimal representation of the IEEE-754 float64 matches the
+//     canonical decimal value of raw without rounding loss;
+//   - precision-losing tokens (e.g., 9007199254740993.0 or 1.00000000000000001)
+//     are rejected with ErrInvalidJSON so RFC 6902 test preconditions cannot
+//     falsely succeed due to silent rounding.
 func parseJSONNumber(raw string) (any, error) {
 	if !strings.ContainsAny(raw, ".eE") {
 		if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
@@ -754,7 +997,105 @@ func parseJSONNumber(raw string) (any, error) {
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return nil, fmt.Errorf("%w: invalid number", ErrInvalidJSON)
 	}
+	rawNeg, rawDigits, rawExp, rawOK := canonicalDecimal(raw)
+	fmtNeg, fmtDigits, fmtExp, fmtOK := canonicalDecimal(strconv.FormatFloat(f, 'g', -1, 64))
+	if !rawOK || !fmtOK || rawNeg != fmtNeg || rawDigits != fmtDigits || rawExp != fmtExp {
+		return nil, fmt.Errorf("%w: number precision exceeds IEEE-754 float64", ErrInvalidJSON)
+	}
 	return f, nil
+}
+
+// canonicalDecimal reduces a JSON number string in O(len(raw)) time and memory
+// (with no arbitrary-precision allocation) to (neg, significantDigits, exp10)
+// where value = (-1)^neg * 0.<significantDigits> * 10^(exp10+1). Zero is
+// represented canonically as (false, "", 0, true).
+func canonicalDecimal(raw string) (neg bool, digits string, exp int64, ok bool) {
+	if len(raw) == 0 {
+		return false, "", 0, false
+	}
+	i := 0
+	if raw[i] == '-' {
+		neg = true
+		i++
+	} else if raw[i] == '+' {
+		i++
+	}
+	if i >= len(raw) {
+		return false, "", 0, false
+	}
+
+	var buf strings.Builder
+	buf.Grow(len(raw))
+	intDigits := 0
+	seenDot := false
+	seenDigit := false
+	for i < len(raw) {
+		c := raw[i]
+		if c >= '0' && c <= '9' {
+			seenDigit = true
+			buf.WriteByte(c)
+			if !seenDot {
+				intDigits++
+			}
+			i++
+		} else if c == '.' && !seenDot {
+			seenDot = true
+			i++
+		} else if c == 'e' || c == 'E' {
+			i++
+			break
+		} else {
+			return false, "", 0, false
+		}
+	}
+	if !seenDigit {
+		return false, "", 0, false
+	}
+
+	var expPart int64
+	if i < len(raw) {
+		expNeg := false
+		if raw[i] == '-' {
+			expNeg = true
+			i++
+		} else if raw[i] == '+' {
+			i++
+		}
+		if i >= len(raw) {
+			return false, "", 0, false
+		}
+		for i < len(raw) {
+			c := raw[i]
+			if c < '0' || c > '9' {
+				return false, "", 0, false
+			}
+			// Clamp huge exponents safely; any non-zero number with |exp| > 10000
+			// cannot match a finite IEEE-754 float64 anyway.
+			if expPart < 1_000_000 {
+				expPart = expPart*10 + int64(c-'0')
+			}
+			i++
+		}
+		if expNeg {
+			expPart = -expPart
+		}
+	}
+
+	s := buf.String()
+	first := 0
+	for first < len(s) && s[first] == '0' {
+		first++
+	}
+	if first == len(s) {
+		// Canonical zero: ignore sign and exponent.
+		return false, "", 0, true
+	}
+	last := len(s) - 1
+	for last > first && s[last] == '0' {
+		last--
+	}
+	exp = expPart + int64(intDigits-1-first)
+	return neg, s[first : last+1], exp, true
 }
 
 // normalizeValue converts arbitrary Go JSON-compatible values into the canonical
@@ -810,7 +1151,11 @@ func normalizeValue(v any, b *budget, depth int) (any, error) {
 		if uint64(x) <= math.MaxInt64 {
 			return int64(x), nil
 		}
-		return float64(x), nil
+		f := float64(x)
+		if uint64(f) != uint64(x) {
+			return nil, fmt.Errorf("%w: uint exceeds exact int64/float64 precision", ErrInvalidValue)
+		}
+		return f, nil
 	case uint8:
 		if err := b.chargeNode(8); err != nil {
 			return nil, err
@@ -833,7 +1178,11 @@ func normalizeValue(v any, b *budget, depth int) (any, error) {
 		if x <= math.MaxInt64 {
 			return int64(x), nil
 		}
-		return float64(x), nil
+		f := float64(x)
+		if uint64(f) != x {
+			return nil, fmt.Errorf("%w: uint64 exceeds exact int64/float64 precision", ErrInvalidValue)
+		}
+		return f, nil
 	case float32:
 		f := float64(x)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
@@ -870,14 +1219,18 @@ func normalizeValue(v any, b *budget, depth int) (any, error) {
 		if err := b.chargeNode(16); err != nil {
 			return nil, err
 		}
-		if err := b.preflightChildren(len(x.entries)); err != nil {
+		remaining := len(x.entries)
+		if err := b.reserveChildren(remaining); err != nil {
 			return nil, err
 		}
+		defer func() { b.unreserveChildren(remaining) }()
 		out := &Object{
 			entries: make([]Entry, 0, len(x.entries)),
 			index:   make(map[string]int, len(x.entries)),
 		}
 		for _, e := range x.entries {
+			b.unreserveChildren(1)
+			remaining--
 			if err := b.chargeBytes(len(e.Key)); err != nil {
 				return nil, err
 			}
@@ -902,15 +1255,19 @@ func normalizeValue(v any, b *budget, depth int) (any, error) {
 		if err := b.chargeNode(16); err != nil {
 			return nil, err
 		}
-		if err := b.preflightChildren(len(x)); err != nil {
+		remaining := len(x)
+		if err := b.reserveChildren(remaining); err != nil {
 			return nil, err
 		}
+		defer func() { b.unreserveChildren(remaining) }()
 		keys := slices.Sorted(maps.Keys(x))
 		out := &Object{
 			entries: make([]Entry, 0, len(keys)),
 			index:   make(map[string]int, len(keys)),
 		}
 		for _, k := range keys {
+			b.unreserveChildren(1)
+			remaining--
 			if err := b.chargeBytes(len(k)); err != nil {
 				return nil, err
 			}
@@ -935,11 +1292,15 @@ func normalizeValue(v any, b *budget, depth int) (any, error) {
 		if err := b.chargeNode(16); err != nil {
 			return nil, err
 		}
-		if err := b.preflightChildren(len(x)); err != nil {
+		remaining := len(x)
+		if err := b.reserveChildren(remaining); err != nil {
 			return nil, err
 		}
+		defer func() { b.unreserveChildren(remaining) }()
 		out := make([]any, len(x))
 		for i, item := range x {
+			b.unreserveChildren(1)
+			remaining--
 			cv, err := normalizeValue(item, b, nextDepth)
 			if err != nil {
 				return nil, err
@@ -959,8 +1320,12 @@ func cloneValue(v any, b *budget, depth int) (any, error) {
 }
 
 // checkSubtreeDepth verifies that inserting v at startDepth will not exceed
-// maxDepth without allocating a copy.
+// maxDepth without allocating a copy, charging cumulative work for every
+// visited container and scalar leaf.
 func checkSubtreeDepth(v any, startDepth, maxDepth int, b *budget) error {
+	if err := b.chargeWork(1); err != nil {
+		return err
+	}
 	switch x := v.(type) {
 	case *Object:
 		if x == nil {
@@ -969,9 +1334,6 @@ func checkSubtreeDepth(v any, startDepth, maxDepth int, b *budget) error {
 		nextDepth := startDepth + 1
 		if nextDepth > maxDepth {
 			return ErrMaxDepthExceeded
-		}
-		if err := b.chargeWork(1); err != nil {
-			return err
 		}
 		for _, e := range x.entries {
 			if err := checkSubtreeDepth(e.Value, nextDepth, maxDepth, b); err != nil {
@@ -986,9 +1348,6 @@ func checkSubtreeDepth(v any, startDepth, maxDepth int, b *budget) error {
 		nextDepth := startDepth + 1
 		if nextDepth > maxDepth {
 			return ErrMaxDepthExceeded
-		}
-		if err := b.chargeWork(1); err != nil {
-			return err
 		}
 		for _, item := range x {
 			if err := checkSubtreeDepth(item, nextDepth, maxDepth, b); err != nil {

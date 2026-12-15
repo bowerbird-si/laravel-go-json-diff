@@ -99,11 +99,12 @@ func (l Limits) Validate() error {
 // single operation to defend against exponential expansion and quadratic CPU
 // attacks (such as repeated RFC 6902 "copy" or array-shift operations).
 type budget struct {
-	limits       Limits
-	nodes        int
-	bytes        int
-	workSteps    int
-	maxWorkSteps int
+	limits        Limits
+	nodes         int
+	reservedNodes int
+	bytes         int
+	workSteps     int
+	maxWorkSteps  int
 }
 
 func newBudget(l Limits) *budget {
@@ -125,7 +126,7 @@ func (b *budget) checkDepth(depth int) error {
 }
 
 func (b *budget) remainingNodes() int {
-	rem := b.limits.MaxNodes - b.nodes
+	rem := b.limits.MaxNodes - b.nodes - b.reservedNodes
 	if rem < 0 {
 		return 0
 	}
@@ -142,8 +143,31 @@ func (b *budget) preflightChildren(count int) error {
 	return nil
 }
 
+// reserveChildren reserves node slots for a container's direct children before
+// allocating capacity proportional to count, preventing nested or cyclic Go
+// containers from repeatedly allocating wide backing arrays before depth
+// rejection. Callers must release unused slots on exit and call
+// unreserveChildren(1) immediately before visiting each child.
+func (b *budget) reserveChildren(count int) error {
+	if err := b.preflightChildren(count); err != nil {
+		return err
+	}
+	b.reservedNodes += count
+	return nil
+}
+
+func (b *budget) unreserveChildren(count int) {
+	if count <= 0 {
+		return
+	}
+	b.reservedNodes -= count
+	if b.reservedNodes < 0 {
+		b.reservedNodes = 0
+	}
+}
+
 func (b *budget) chargeNode(estimatedBytes int) error {
-	if b.nodes >= b.limits.MaxNodes {
+	if b.nodes >= b.limits.MaxNodes || b.nodes+b.reservedNodes >= b.limits.MaxNodes {
 		return ErrMaxNodesExceeded
 	}
 	b.nodes++

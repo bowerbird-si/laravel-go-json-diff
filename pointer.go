@@ -70,10 +70,16 @@ func validateSegmentsLimits(segments []string, limits Limits) error {
 		if !utf8.ValidString(seg) {
 			return fmt.Errorf("%w: invalid UTF-8 in pointer segment", ErrInvalidPointer)
 		}
-		if len(seg) > limits.MaxPathLength || totalLen > limits.MaxPathLength-len(seg)-1 {
+		// Count the exact RFC 6901 encoded byte length ('~' -> "~0", '/' -> "~1").
+		extra := strings.Count(seg, "~") + strings.Count(seg, "/")
+		if len(seg) > limits.MaxPathLength || extra > limits.MaxPathLength-len(seg) {
 			return ErrPathTooLong
 		}
-		totalLen += len(seg) + 1
+		escapedLen := len(seg) + extra
+		if totalLen > limits.MaxPathLength-escapedLen-1 {
+			return ErrPathTooLong
+		}
+		totalLen += escapedLen + 1
 	}
 	return nil
 }
@@ -532,11 +538,19 @@ func PointerRemove(doc any, segments []string, flags PointerFlag, opts ...Pointe
 }
 
 func pointerRemoveInPlace(holder any, segments []string, flags PointerFlag, depth int, b *budget) (any, any, error) {
+	updated, removed, _, err := pointerRemoveInPlaceWithUndo(holder, segments, flags, depth, b)
+	return updated, removed, err
+}
+
+// pointerRemoveInPlaceWithUndo removes segments from holder and returns a
+// zero-budget undo callback that restores the exact pre-remove state (including
+// *Object key order) if a subsequent step in an RFC 6902 move fails.
+func pointerRemoveInPlaceWithUndo(holder any, segments []string, flags PointerFlag, depth int, b *budget) (any, any, func(), error) {
 	if err := b.checkDepth(depth); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if len(segments) == 0 {
-		return holder, holder, nil
+		return holder, holder, func() {}, nil
 	}
 
 	key := segments[0]
@@ -545,50 +559,68 @@ func pointerRemoveInPlace(holder any, segments []string, flags PointerFlag, dept
 	switch node := holder.(type) {
 	case *Object:
 		if node == nil {
-			return nil, nil, ErrKeyNotFound
+			return nil, nil, nil, ErrKeyNotFound
 		}
-		val, ok := node.Get(key)
+		origIdx, ok := node.index[key]
 		if !ok {
-			return nil, nil, ErrKeyNotFound
+			return nil, nil, nil, ErrKeyNotFound
 		}
+		val := node.entries[origIdx].Value
 		if len(rest) == 0 {
 			if err := b.chargeWork(len(node.entries)); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			node.Delete(key)
-			return node, val, nil
+			undo := func() {
+				node.insertAt(origIdx, key, val)
+			}
+			return node, val, undo, nil
 		}
-		updated, removed, err := pointerRemoveInPlace(val, rest, flags, depth+1, b)
+		updated, removed, childUndo, err := pointerRemoveInPlaceWithUndo(val, rest, flags, depth+1, b)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		node.Set(key, updated)
-		return node, removed, nil
+		undo := func() {
+			node.Set(key, val)
+			if childUndo != nil {
+				childUndo()
+			}
+		}
+		return node, removed, undo, nil
 
 	case []any:
 		idx, ok := parseArrayIndexStrict(key)
 		if !ok || idx < 0 || idx >= len(node) {
-			return nil, nil, ErrKeyNotFound
+			return nil, nil, nil, ErrKeyNotFound
 		}
 		if len(rest) == 0 {
 			if err := b.chargeWork(len(node)); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			removed := node[idx]
 			out := make([]any, 0, len(node)-1)
 			out = append(out, node[:idx]...)
 			out = append(out, node[idx+1:]...)
-			return out, removed, nil
+			// node itself was not mutated; parent undo (or caller's root ref) restores it.
+			return out, removed, func() {}, nil
 		}
-		updated, removed, err := pointerRemoveInPlace(node[idx], rest, flags, depth+1, b)
+		oldChild := node[idx]
+		updated, removed, childUndo, err := pointerRemoveInPlaceWithUndo(oldChild, rest, flags, depth+1, b)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		node[idx] = updated
-		return node, removed, nil
+		undo := func() {
+			node[idx] = oldChild
+			if childUndo != nil {
+				childUndo()
+			}
+		}
+		return node, removed, undo, nil
 
 	default:
-		return nil, nil, ErrKeyNotFound
+		return nil, nil, nil, ErrKeyNotFound
 	}
 }
 
