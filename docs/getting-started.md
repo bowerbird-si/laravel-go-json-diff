@@ -4,7 +4,7 @@ Install `laravel-go-json-diff`, compute your first unordered JSON diff with key-
 
 ## Prerequisites
 
-- Go 1.27 or newer (matching `go.laravel.com v0.3.0`).
+- Go 1.27 or newer (matching `go.laravel.com v0.4.0`).
 - No third-party dependencies are needed when importing only the root `jsondiff` package.
 
 ## Install
